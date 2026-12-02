@@ -522,24 +522,6 @@ export function createServer(
     }
   );
 
-    const nowSecs = Math.floor(Date.now() / 1000);
-    const rateAgeSecs = Math.max(0, nowSecs - cached.updatedAt);
-    const stale = rateAgeSecs > DEFAULT_FX_STALENESS_SECS;
-
-    const amountUsdc = Number(amountStroops) / 10 ** USDC_DECIMALS;
-    const amountFiat = amountUsdc * cached.rate;
-
-    res.status(200).json({
-      from,
-      to,
-      amount_usdc: formatFixed(amountUsdc, 2),
-      amount_fiat: formatFixed(amountFiat, 2),
-      rate: formatFixed(cached.rate, 2),
-      rate_age_secs: rateAgeSecs,
-      stale,
-    });
-  });
-
   // Issue #817: auth endpoints (stricter 10 req/min per-IP via rate limiter above)
   app.post("/v1/auth/login", (req: Request, res: Response) => {
     const apiKey =
