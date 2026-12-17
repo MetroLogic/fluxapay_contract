@@ -10,10 +10,18 @@ on:
     # Every day at 02:00 UTC.
     - cron: "0 2 * * *"
   workflow_dispatch:
+    # Issue #1398: optionally also post a "nightly tests green" message.
+    inputs:
+      notify-on-success:
+        description: "Also post a success notification to the webhook"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
   issues: write
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,7 +68,7 @@ jobs:
   notify-failure:
     name: Report failure
     needs: [full-test]
-    if: failure() && github.event_name == 'schedule'
+    if: always() && needs.full-test.result == 'failure'
     runs-on: ubuntu-latest
     steps:
       - name: Open or update nightly-failure issue
@@ -80,3 +88,55 @@ jobs:
             gh issue create --title "Nightly full test run failing" \
               --label nightly-failure --body "$BODY"
           fi
+
+      # Issue #1398: post a failure summary to the configured Slack or
+      # Discord webhook (NIGHTLY_NOTIFICATION_WEBHOOK secret). The step
+      # degrades gracefully (is skipped) when the secret is not set.
+      - name: Post failure summary to webhook
+        env:
+          NIGHTLY_NOTIFICATION_WEBHOOK: ${{ secrets.NIGHTLY_NOTIFICATION_WEBHOOK }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$NIGHTLY_NOTIFICATION_WEBHOOK" ]; then
+            echo "NIGHTLY_NOTIFICATION_WEBHOOK is not set; skipping notification."
+            exit 0
+          fi
+
+          # Collect the failed job name(s) and the first error line from
+          # the failed job logs of this run.
+          FAILED_JOBS=$(gh run view "$GITHUB_RUN_ID" --json jobs \
+            --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')
+          FIRST_ERROR=$(gh run view "$GITHUB_RUN_ID" --log-failed 2>/dev/null \
+            | grep -m1 -iE 'error|FAILED|panicked' || echo "unknown (see run logs)")
+
+          MESSAGE=":rotating_light: *Nightly run failed*\n*Workflow:* ${WORKFLOW_NAME}\n*Failed job(s):* ${FAILED_JOBS:-unknown}\n*First error:* ${FIRST_ERROR}\n*Run:* ${RUN_URL}"
+
+          # Both Slack incoming-webhooks and Discord /slack-compatible
+          # webhooks accept the {"text": "..."} payload shape.
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            -d "{\"text\": \"$(printf '%b' "$MESSAGE" | sed 's/"/\\"/g')\"}" \
+            "$NIGHTLY_NOTIFICATION_WEBHOOK"
+
+  notify-success:
+    name: Report success (optional)
+    needs: [full-test]
+    if: always() && needs.full-test.result == 'success' && inputs.notify-on-success == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post nightly-green message to webhook
+        env:
+          NIGHTLY_NOTIFICATION_WEBHOOK: ${{ secrets.NIGHTLY_NOTIFICATION_WEBHOOK }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$NIGHTLY_NOTIFICATION_WEBHOOK" ]; then
+            echo "NIGHTLY_NOTIFICATION_WEBHOOK is not set; skipping notification."
+            exit 0
+          fi
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            -d "{\"text\": \":white_check_mark: Nightly tests green — ${WORKFLOW_NAME} (${RUN_URL})\"}" \
+            "$NIGHTLY_NOTIFICATION_WEBHOOK"
+

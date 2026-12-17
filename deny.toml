@@ -48,3 +48,11 @@ deny = []
 # and a reason. Do not skip crates that are present in the production graph.
 skip = []
 skip-tree = []
+
+# Issue #1397: only allow dependencies from crates.io and pinned git
+# sources. Any unknown registry or git source fails the security audit.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
