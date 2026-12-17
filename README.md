@@ -445,3 +445,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1318 -->
 - #1318: fix: payment_link_test.rs passes 8 args to create_link which now takes 9
+
+<!-- handsoff-issue-1319 -->
+- #1319: fix: test.rs calls create_stream/get_stream/batch_withdraw_to with outdated signatures
