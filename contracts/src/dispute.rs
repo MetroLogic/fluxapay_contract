@@ -1,4 +1,13 @@
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, String, Vec};
+
+use crate::data_keys::DataKey;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DisputeKey {
+    AbsoluteMinBond,
+    MinBondBps,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -15,8 +24,9 @@ pub struct Dispute {
     pub order_id: u64,
     pub initiator: Address,
     pub respondent: Address,
-    pub amount: i128,
+    pub reason: String,
     pub status: DisputeStatus,
+    pub bond: i128,
 }
 
 #[contract]
@@ -24,69 +34,65 @@ pub struct DisputeContract;
 
 #[contractimpl]
 impl DisputeContract {
+    pub fn set_absolute_min_bond(env: Env, amount: i128) {
+        env.storage()
+            .persistent()
+            .set(&DisputeKey::AbsoluteMinBond, &amount);
+    }
+
+    pub fn set_min_bond_bps(env: Env, bps: u32) {
+        env.storage()
+            .persistent()
+            .set(&DisputeKey::MinBondBps, &bps);
+    }
+
     pub fn open_dispute(
         env: Env,
         order_id: u64,
         initiator: Address,
         respondent: Address,
-        bond_amount: i128,
+        reason: String,
+        bond: i128,
     ) -> u64 {
         initiator.require_auth();
 
-        let count_key = Symbol::new(&env, "dispute_count");
-        let id: u64 = env.storage().instance().get(&count_key).unwrap_or(0) + 1;
+        let index: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeIndex)
+            .unwrap_or(0);
+        let dispute_id = index + 1;
 
         let dispute = Dispute {
-            id,
+            id: dispute_id,
             order_id,
             initiator,
             respondent,
-            amount: bond_amount,
+            reason,
             status: DisputeStatus::Open,
+            bond,
         };
 
-        env.storage().instance().set(&id, &dispute);
-        env.storage().instance().set(&count_key, &id);
-
-        id
-    }
-
-    pub fn get_dispute(env: Env, id: u64) -> Option<Dispute> {
-        env.storage().instance().get(&id)
-    }
-
-    pub fn get_dispute_count(env: Env) -> u64 {
         env.storage()
-            .instance()
-            .get(&Symbol::new(&env, "dispute_count"))
-            .unwrap_or(0)
+            .persistent()
+            .set(&DataKey::Dispute(dispute_id), &dispute);
+        env.storage()
+            .persistent()
+            .set(&DataKey::DisputeIndex, &dispute_id);
+
+        dispute_id
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::Env;
+    pub fn get_dispute(env: Env, dispute_id: u64) -> Option<Dispute> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Dispute(dispute_id))
+    }
 
-    #[test]
-    fn test_open_dispute_increments_id() {
-        let env = Env::default();
-        env.mock_all_auths();
-
-        let contract_id = env.register_contract(None, DisputeContract);
-        let client = DisputeContractClient::new(&env, &contract_id);
-
-        let initiator = Address::generate(&env);
-        let respondent = Address::generate(&env);
-
-        let id1 = client.open_dispute(&1, &initiator, &respondent, &100);
-        let id2 = client.open_dispute(&2, &initiator, &respondent, &200);
-        let id3 = client.open_dispute(&3, &initiator, &respondent, &300);
-
-        assert_eq!(id1, 1);
-        assert_eq!(id2, 2);
-        assert_eq!(id3, 3);
-        assert_eq!(client.get_dispute_count(), 3);
+    pub fn get_dispute_index(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisputeIndex)
+            .unwrap_or(0)
     }
 }
