@@ -23,3 +23,6 @@ mod subscription_lifecycle_test;
 
 #[cfg(test)]
 mod htlc_test;
+
+#[cfg(test)]
+mod treasury_multitoken_test;
