@@ -67,6 +67,118 @@ const payment = await client.createPayment({
 Nothing to change if you don't use these fields — omit them and behavior is
 identical to v0.x.
 
+### `registerMerchant` gained a sixth `feeConfig` parameter
+
+The on-chain `register_merchant` entry point grew a sixth parameter,
+`fee_config: MaybeFeeConfig`, so each merchant can carry a custom fee
+configuration instead of only the platform default. Any code compiled against
+the older five-argument binding fails with an argument-count/type error until
+updated. The minimum SDK version that includes the six-argument binding is the
+`1.0.0` line currently on `main` (see [`sdk/CHANGELOG.md`](../sdk/CHANGELOG.md);
+pre-1.0 `0.x` releases carry the old signature).
+
+**Before (v0.x, five parameters):**
+
+```typescript
+await registry.registerMerchant({
+  merchantId: "G...",
+  businessName: "Acme Ltd",
+  kycTier: "basic",
+  payoutAddress: "G...",
+  bankAccount: null,
+});
+```
+
+**After (v1.0, six parameters):**
+
+```typescript
+await registry.registerMerchant({
+  merchantId: "G...",
+  businessName: "Acme Ltd",
+  kycTier: "basic",
+  payoutAddress: "G...",
+  bankAccount: null,
+  // New in v1.0: per-merchant fee configuration (required parameter).
+  feeConfig: MaybeFeeConfig.None(),
+});
+```
+
+**Understanding `MaybeFeeConfig`.** On-chain Soroban types cannot use
+`Option<FeeConfig>` directly for a `#[contracttype]` struct, so the contract
+wraps the fee configuration in a nullable enum, exposed to TypeScript as
+`MaybeFeeConfig`:
+
+- `MaybeFeeConfig.None()` — the merchant has **no custom fee configuration**;
+  settlement falls back to the platform-wide default fee and registry-calculated
+  platform fee. Use this for the vast majority of merchants.
+- `MaybeFeeConfig.Some({ platformFeeBps: 80n, fixedFee: 0n, feeRecipient: null })` —
+  the merchant **does** carry a custom configuration. `settle_payment` then
+  applies `platform_fee_bps` (basis points) plus `fixed_fee` to that payment,
+  routing the collected fee to `feeRecipient` (or the admin when `null`).
+
+Passing the wrong variant is not a runtime error you can catch later: `None`
+means "default fees", `Some` means "these exact fees". Pick deliberately. The
+read-back path returns the same union — always branch on the variant before
+reading fields:
+
+```typescript
+const merchant = await registry.getMerchant("G...");
+if (merchant.fee_config.isSome()) {
+  const cfg = merchant.fee_config.unwrap();
+  console.log("custom fee:", cfg.platform_fee_bps, "bps");
+} else {
+  console.log("platform default fee applies");
+}
+```
+
+### `createLink` gained a `metadata` parameter
+
+The on-chain `create_link` entry point gained a
+`metadata: Option<Map<String, String>>` parameter, letting merchants attach
+arbitrary key/value data to a payment link (mirroring the `metadata` field on
+`create_payment`). Calls compiled against the older argument list fail with an
+argument-count error until updated; the same `1.0.0` SDK line carries the new
+binding.
+
+**Before (v0.x):**
+
+```typescript
+const linkId = await client.createLink({
+  merchant: "G...",
+  linkId: "link_123",
+  amount: 1000n,
+  currency: "USDC",
+  description: "Test Link",
+  expiresAt: null,
+  maxUses: null,
+  directTransfer: false,
+});
+```
+
+**After (v1.0):**
+
+```typescript
+const linkId = await client.createLink({
+  merchant: "G...",
+  linkId: "link_123",
+  amount: 1000n,
+  currency: "USDC",
+  description: "Test Link",
+  expiresAt: null,
+  maxUses: null,
+  directTransfer: false,
+  // New in v1.0: link-level metadata. Same limits as payment metadata:
+  // at most 20 keys, values up to 256 characters. Exceeding them fails
+  // link creation with MetadataTooLarge (#49) / MetadataValueTooLong (#47).
+  metadata: { campaign: "spring-sale", channel: "email" },
+});
+```
+
+Omit `metadata` (or pass `null`) to create a link without metadata; behavior
+otherwise matches v0.x. Metadata is copied onto every `PaymentCharge` generated
+from the link via `use_link`, so lookups on payments keep working without an
+extra `getLink` round-trip.
+
 ### `PaymentCharge` gained `payment_link_id`
 
 Payments created through `use_link` now carry a `payment_link_id` field so
@@ -210,6 +322,8 @@ Before deploying a version bump, re-run this matrix against testnet:
 | Area | What to test |
 | --- | --- |
 | Payment creation | `createPayment` with and without the new optional fields (`metadata`, `feeWaiverCode`) |
+| Merchant registration | `registerMerchant` with `feeConfig: MaybeFeeConfig.None()` and with a `Some({...})` custom fee config; read both back and assert the variant round-trips |
+| Payment link creation | `createLink` with and without `metadata`; assert the metadata is present on payments created from the link via `useLink` |
 | Payment link payments | `useLink` → `getPayment` round-trip; assert `payment_link_id` matches the link used, and is `undefined` for a payment created via `createPayment` |
 | SEP-10 token refresh | Construct a client with `refreshCredentials` and a token near expiry; assert the callback fires once and concurrent calls share a single refresh |
 | Error handling | Trigger at least one known contract error (e.g. duplicate `paymentId`) and assert it surfaces as `FluxapayError` with the expected `contractErrorName` |
