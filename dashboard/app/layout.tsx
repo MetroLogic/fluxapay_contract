@@ -3,6 +3,7 @@ import "./globals.css";
 import { AuthProvider } from "@/lib/auth-provider";
 import { Nav } from "@/components/nav";
 import { RouteGuard } from "@/components/route-guard";
+import { SessionRefresh } from "@/components/session-refresh";
 
 export const metadata: Metadata = {
   title: "FluxaPay Merchant Dashboard",
@@ -31,6 +32,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
       <body className="min-h-screen bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100">
+        <SessionRefresh />
         <AuthProvider>
           <RouteGuard>
             <Nav />
