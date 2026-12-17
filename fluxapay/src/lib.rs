@@ -85,7 +85,8 @@ pub use gas_estimator::{
 };
 pub use merchant_registry::{
     FeeConfig, KycTier, MaybeFeeConfig, Merchant, MerchantError, MerchantRegistry,
-    MerchantRegistryClient,
+    MerchantRegistryClient, RollingReservePolicy, TierDowngradeProposal,
+    TIER_DOWNGRADE_COOLDOWN_SECS,
 };
 pub use payment_processor::*;
 pub use refund_manager::*;

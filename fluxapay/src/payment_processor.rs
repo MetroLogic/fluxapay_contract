@@ -1404,6 +1404,30 @@ impl PaymentProcessor {
         Self::set_global_pause(env, admin, paused, reason)
     }
 
+    /// Pause the contract (issue #1408).
+    ///
+    /// Stores the caller's address and the current ledger timestamp in `PauseState`
+    /// so the dashboard and audit logs can show who triggered the pause and when.
+    /// Equivalent to `set_global_pause(admin, true, reason)` but named explicitly
+    /// for compliance tooling that inspects contract entry points by name.
+    pub fn pause_contract(env: Env, admin: Address, reason: String) -> Result<(), Error> {
+        Self::set_global_pause(env, admin, true, reason)
+    }
+
+    /// Unpause the contract (issue #1408).
+    ///
+    /// The previous `PauseState` (admin, reason, timestamp) is **overwritten** with
+    /// the caller's address and the current ledger timestamp so the audit log always
+    /// reflects the most recent state change. Callers that need the original pause
+    /// record should read `get_pause_info` before calling this function.
+    ///
+    /// Design note: we intentionally overwrite rather than retain the old record
+    /// because `get_pause_info` is a point-in-time snapshot, not a log. For a full
+    /// history use the `CONTRACT/GLOBAL_UNPAUSED` event emitted here.
+    pub fn unpause_contract(env: Env, admin: Address, reason: String) -> Result<(), Error> {
+        Self::set_global_pause(env, admin, false, reason)
+    }
+
     /// Get the current creation-only pause state (issue #670).
     ///
     /// Distinct from `get_pause_info`, which returns the consolidated global + creation

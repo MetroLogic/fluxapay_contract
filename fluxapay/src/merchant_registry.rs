@@ -282,6 +282,8 @@ pub enum MerchantDataKey {
     MerchantReserveLocked(Address),
     /// Issue #1017: Monotonic reserve bucket id counter, unique per merchant.
     MerchantReserveBucketCounter(Address),
+    /// Issue #1407: Pending tier downgrade proposal for a merchant.
+    TierDowngradeProposal(Address),
 }
 
 /// ~3 years at 5s/ledger — mirrors `LONG_LIVE_TTL` in lib.rs (issue #667).
@@ -334,6 +336,29 @@ pub struct MerchantPage {
     pub next_cursor: Option<String>,
 }
 
+/// Issue #1407: A pending two-step KYC tier downgrade proposal.
+///
+/// Created by `propose_tier_downgrade` and confirmed (after a 24-hour cooldown)
+/// by `confirm_tier_downgrade`. The proposal can be cancelled at any time via
+/// `cancel_tier_downgrade`. Once confirmed the merchant's `kyc_tier` is updated
+/// and the proposal is removed from storage.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TierDowngradeProposal {
+    /// Admin who proposed the downgrade.
+    pub proposer: Address,
+    /// Target tier (must be lower than the merchant's current tier).
+    pub new_tier: KycTier,
+    /// Ledger timestamp when the proposal was created.
+    pub proposed_at: u64,
+    /// Earliest timestamp at which `confirm_tier_downgrade` may be called
+    /// (== `proposed_at + TIER_DOWNGRADE_COOLDOWN_SECS`).
+    pub earliest_confirm_at: u64,
+}
+
+/// Cooldown between proposing and confirming a tier downgrade: 24 hours in seconds.
+pub const TIER_DOWNGRADE_COOLDOWN_SECS: u64 = 24 * 60 * 60;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -354,6 +379,21 @@ pub enum MerchantError {
     /// Issue #777: Payment amount or monthly volume exceeds the merchant's KYC tier limit.
     KycLimitExceeded = 12,
     PageSizeTooLarge = 13,
+    InvalidVersion = 14,
+    /// Issue #1017: `reserve_bps` outside `0..=10_000`.
+    InvalidReservePolicy = 15,
+    /// Issue #1014: Payment amount exceeds the merchant's KYC tier single-payment limit.
+    TierSingleLimitExceeded = 15,
+    /// Issue #1014: Payment would exceed the merchant's KYC tier monthly volume limit.
+    TierMonthlyLimitExceeded = 16,
+    /// Issue #1407: A tier downgrade proposal already exists for this merchant.
+    DowngradeProposalAlreadyExists = 17,
+    /// Issue #1407: No pending tier downgrade proposal found for this merchant.
+    NoDowngradeProposal = 18,
+    /// Issue #1407: `confirm_tier_downgrade` called before the 24-hour cooldown elapsed.
+    DowngradeCooldownNotElapsed = 19,
+    /// Issue #1407: Proposed tier is not lower than the merchant's current tier.
+    InvalidDowngradeTier = 20,
     ProposalAlreadyExecuted = 14,
     ProposalThresholdNotMet = 15,
     SuspensionStakeNotFound = 16,
@@ -3024,5 +3064,189 @@ impl MerchantRegistry {
             .persistent()
             .get(&MerchantDataKey::MerchantReserveLocked(merchant_id))
             .unwrap_or(0)
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  Issue #1407: Two-step KYC tier downgrade with 24-hour cooldown     */
+    /* ------------------------------------------------------------------ */
+
+    /// Admin-only: propose a KYC tier downgrade for a merchant.
+    ///
+    /// The downgrade is not applied immediately. `confirm_tier_downgrade` must
+    /// be called at least `TIER_DOWNGRADE_COOLDOWN_SECS` (24 hours) later to
+    /// commit the change. Only one pending proposal may exist per merchant at a
+    /// time; call `cancel_tier_downgrade` first to replace an existing one.
+    ///
+    /// In-flight payments created before confirmation continue to be processed
+    /// under the old tier limits — the tier change only affects payments created
+    /// after `confirm_tier_downgrade` completes.
+    ///
+    /// Emits a `MERCHANT/TIER_DOWNGRADE_PROPOSED` event.
+    #[allow(deprecated)]
+    pub fn propose_tier_downgrade(
+        env: Env,
+        admin: Address,
+        merchant_id: Address,
+        new_tier: KycTier,
+    ) -> Result<(), MerchantError> {
+        admin.require_auth();
+
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&MerchantDataKey::Admin)
+            .ok_or(MerchantError::Unauthorized)?;
+        if admin != stored_admin {
+            return Err(MerchantError::Unauthorized);
+        }
+
+        let merchant = Self::get_merchant_internal(&env, &merchant_id)?;
+
+        // Ensure the proposed tier is actually lower than the current tier.
+        let tier_level = |t: &KycTier| -> u32 {
+            match t {
+                KycTier::Unverified => 0,
+                KycTier::Basic => 1,
+                KycTier::Full => 2,
+                KycTier::Business => 3,
+            }
+        };
+        if tier_level(&new_tier) >= tier_level(&merchant.kyc_tier) {
+            return Err(MerchantError::InvalidDowngradeTier);
+        }
+
+        // Reject if a proposal already exists.
+        let proposal_key = MerchantDataKey::TierDowngradeProposal(merchant_id.clone());
+        if env.storage().persistent().has(&proposal_key) {
+            return Err(MerchantError::DowngradeProposalAlreadyExists);
+        }
+
+        let now = env.ledger().timestamp();
+        let proposal = TierDowngradeProposal {
+            proposer: admin.clone(),
+            new_tier: new_tier.clone(),
+            proposed_at: now,
+            earliest_confirm_at: now.saturating_add(TIER_DOWNGRADE_COOLDOWN_SECS),
+        };
+        env.storage().persistent().set(&proposal_key, &proposal);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "MERCHANT"),
+                Symbol::new(&env, "TIER_DOWNGRADE_PROPOSED"),
+            ),
+            (merchant_id, new_tier, now),
+        );
+
+        Ok(())
+    }
+
+    /// Admin-only: confirm a pending tier downgrade proposal.
+    ///
+    /// May only be called at least 24 hours after `propose_tier_downgrade`.
+    /// On success the merchant's `kyc_tier` is updated and the proposal is
+    /// removed from storage. In-flight payments created before this call are
+    /// **not** affected; they continue to be validated under the tier that was
+    /// active when they were created.
+    ///
+    /// Emits a `MERCHANT/TIER_DOWNGRADE_CONFIRMED` event.
+    #[allow(deprecated)]
+    pub fn confirm_tier_downgrade(
+        env: Env,
+        admin: Address,
+        merchant_id: Address,
+    ) -> Result<(), MerchantError> {
+        admin.require_auth();
+
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&MerchantDataKey::Admin)
+            .ok_or(MerchantError::Unauthorized)?;
+        if admin != stored_admin {
+            return Err(MerchantError::Unauthorized);
+        }
+
+        let proposal_key = MerchantDataKey::TierDowngradeProposal(merchant_id.clone());
+        let proposal: TierDowngradeProposal = env
+            .storage()
+            .persistent()
+            .get(&proposal_key)
+            .ok_or(MerchantError::NoDowngradeProposal)?;
+
+        let now = env.ledger().timestamp();
+        if now < proposal.earliest_confirm_at {
+            return Err(MerchantError::DowngradeCooldownNotElapsed);
+        }
+
+        // Apply the downgrade.
+        let mut merchant = Self::get_merchant_internal(&env, &merchant_id)?;
+        let confirmed_tier = proposal.new_tier.clone();
+        merchant.kyc_tier = confirmed_tier.clone();
+        env.storage()
+            .persistent()
+            .set(&MerchantDataKey::Merchant(merchant_id.clone()), &merchant);
+
+        // Remove the proposal.
+        env.storage().persistent().remove(&proposal_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "MERCHANT"),
+                Symbol::new(&env, "TIER_DOWNGRADE_CONFIRMED"),
+            ),
+            (merchant_id, confirmed_tier, now),
+        );
+
+        Ok(())
+    }
+
+    /// Admin-only: cancel a pending tier downgrade proposal.
+    ///
+    /// The merchant's tier is left unchanged. The proposal is removed from
+    /// storage so a new one can be created if needed.
+    #[allow(deprecated)]
+    pub fn cancel_tier_downgrade(
+        env: Env,
+        admin: Address,
+        merchant_id: Address,
+    ) -> Result<(), MerchantError> {
+        admin.require_auth();
+
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&MerchantDataKey::Admin)
+            .ok_or(MerchantError::Unauthorized)?;
+        if admin != stored_admin {
+            return Err(MerchantError::Unauthorized);
+        }
+
+        let proposal_key = MerchantDataKey::TierDowngradeProposal(merchant_id.clone());
+        if !env.storage().persistent().has(&proposal_key) {
+            return Err(MerchantError::NoDowngradeProposal);
+        }
+
+        env.storage().persistent().remove(&proposal_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "MERCHANT"),
+                Symbol::new(&env, "TIER_DOWNGRADE_CANCELLED"),
+            ),
+            (merchant_id, env.ledger().timestamp()),
+        );
+
+        Ok(())
+    }
+
+    /// Read the pending tier downgrade proposal for a merchant, if any.
+    pub fn get_tier_downgrade_proposal(
+        env: Env,
+        merchant_id: Address,
+    ) -> Option<TierDowngradeProposal> {
+        env.storage()
+            .persistent()
+            .get(&MerchantDataKey::TierDowngradeProposal(merchant_id))
     }
 }
