@@ -17,6 +17,9 @@ export default function HomePage() {
   const router = useRouter();
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Issue #1385: surfaced when a JWT refresh failed and the user was sent
+  // back here with ?reason=session_expired.
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [status, setStatus] = useState<PaymentStatus>('Pending');
   const [remaining, setRemaining] = useState<string | null>(null);
   const [paymentId, setPaymentId] = useState<string | null>(null);
@@ -35,6 +38,7 @@ export default function HomePage() {
     const params = new URLSearchParams(window.location.search);
     setPaymentId(params.get('payment_id'));
     setSuccessUrl(params.get('success_url'));
+    setSessionExpired(params.get('reason') === 'session_expired');
   }, []);
 
   useEffect(() => {
@@ -163,6 +167,15 @@ export default function HomePage() {
         <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
           Connect your Freighter wallet to authenticate via SEP-10 and manage payments.
         </p>
+
+        {sessionExpired ? (
+          <div
+            role="alert"
+            className="mt-6 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-900/40 dark:text-amber-200"
+          >
+            Your session expired. Please reconnect your wallet to continue.
+          </div>
+        ) : null}
 
         {paymentId ? (
           <div
