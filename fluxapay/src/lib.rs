@@ -11,8 +11,14 @@ pub const PAYMENT_TOLERANCE: i128 = 1;
 /// Issue #1025: Maximum tip/gratuity as a fraction of the base payment amount, in
 /// basis points (2000 = 20%). Enforced by `verify_payment` when `tip_enabled` is set.
 pub const MAX_TIP_BPS: i128 = 2000;
-const SHORT_LIVE_TTL: u32 = 120_960; // ~1 week at 5s/ledger
-const LONG_LIVE_TTL: u32 = 18_921_600; // ~3 years at 5s/ledger
+// Issue #1410: TTL constants with derivation comments and compile-time overflow assertions.
+/// ~1 week at 5s/ledger: 7 * 24 * 60 * 60 / 5 = 120_960 ledgers
+const SHORT_LIVE_TTL: u32 = 120_960;
+/// ~3 years at 5s/ledger: 3 * 365 * 24 * 60 * 60 / 5 = 18_921_600 ledgers
+const LONG_LIVE_TTL: u32 = 18_921_600;
+// Compile-time guards: catch any edit that would overflow u32 before it ships.
+const _: () = assert!(SHORT_LIVE_TTL < u32::MAX, "SHORT_LIVE_TTL overflows u32");
+const _: () = assert!(LONG_LIVE_TTL < u32::MAX, "LONG_LIVE_TTL overflows u32");
 const TTL_BUMP_THRESHOLD_DIVISOR: u32 = 5;
 const CREATE_PAYMENT_WINDOW_SECS: u64 = 60;
 const CREATE_PAYMENT_MAX_PER_WINDOW: u32 = 30;
@@ -22,11 +28,14 @@ const REFUND_FEE_BPS: i128 = 100;
 const REFUND_COOLDOWN_SECS: u64 = 300;
 /// Default refund request expiry period (30 days in seconds).
 const REFUND_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
-/// Issue #638: TTL (in ledgers, ~5s each) for a stored refund idempotency key â€”
-/// 30 days, matching the payment `client_token` retention window.
+/// Issue #638: TTL (in ledgers, ~5s each) for a stored refund idempotency key --
+/// 30 days, matching the `client_token` retention window (30 * 24 * 60 * 60 / 5 = 518_400 ledgers).
 const REFUND_IDEMPOTENCY_TTL_LEDGERS: u32 = (30 * 24 * 60 * 60) / 5;
-/// Issue #761: TTL for a payment idempotency key (24 hours at 5s per ledger).
+/// Issue #761: TTL for a payment idempotency key (24 * 60 * 60 / 5 = 17_280 ledgers at 5s/ledger).
 const PAYMENT_IDEMPOTENCY_TTL_LEDGERS: u32 = (24 * 60 * 60) / 5;
+// Issue #1410: compile-time guards for derived TTL constants.
+const _: () = assert!(REFUND_IDEMPOTENCY_TTL_LEDGERS < u32::MAX, "REFUND_IDEMPOTENCY_TTL_LEDGERS overflows u32");
+const _: () = assert!(PAYMENT_IDEMPOTENCY_TTL_LEDGERS < u32::MAX, "PAYMENT_IDEMPOTENCY_TTL_LEDGERS overflows u32");
 /// Issue #480: Minimum time between daily settlements (24 hours in seconds).
 const SETTLEMENT_DAILY_INTERVAL_SECS: u64 = 86_400;
 /// Issue #480: Minimum time between weekly settlements (7 days in seconds).
@@ -2710,6 +2719,12 @@ pub use merchant_registry::{
     /// identically to `create_dispute`; failures do not revert successes.
     /// Bonds are deducted only for successful disputes.
     /// Emits `DISPUTE/BATCH_CREATED` with `(success_count, fail_count)`.
+    ///
+    /// Issue #1413: pre-flight per-caller window check. The batch is rejected
+    /// before any dispute is processed if adding N items to the caller's current
+    /// open-dispute count would exceed the configured `per_payer_open` cap.
+    /// This shares the same counter as `create_dispute` so both paths are
+    /// guarded by the same window.
     pub fn batch_create_disputes(
         env: Env,
         disputes: Vec<CreateDisputeArgs>,
@@ -2719,6 +2734,29 @@ pub use merchant_registry::{
         if max_batch > MAX_DISPUTE_BATCH || disputes.len() > effective_max {
             return Err(Error::BatchTooLarge);
         }
+
+        // Issue #1413: reject the whole batch up front if any single disputer
+        // would exceed their per-window open-dispute cap by filing N items at once.
+        let n = disputes.len();
+        let limits = Self::get_dispute_rate_limits(&env);
+        for args in disputes.iter() {
+            let open: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::PayerOpenDisputeCount(args.disputer.clone()))
+                .unwrap_or(0);
+            // Count how many items in *this* batch belong to the same disputer.
+            let mut batch_count: u32 = 0;
+            for a in disputes.iter() {
+                if a.disputer == args.disputer {
+                    batch_count = batch_count.saturating_add(1);
+                }
+            }
+            if open.saturating_add(batch_count) > limits.per_payer_open {
+                return Err(Error::RateLimitExceeded);
+            }
+        }
+        let _ = n; // suppress unused warning
 
         let mut results: Vec<DisputeBatchItemResult> = vec![&env];
         let mut success_count: u32 = 0;

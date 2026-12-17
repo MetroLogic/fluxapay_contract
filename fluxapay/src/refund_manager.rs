@@ -2417,6 +2417,12 @@ impl RefundManager {
     /// identically to `create_dispute`; failures do not revert successes.
     /// Bonds are deducted only for successful disputes.
     /// Emits `DISPUTE/BATCH_CREATED` with `(success_count, fail_count)`.
+    ///
+    /// Issue #1413: pre-flight per-caller window check. The batch is rejected
+    /// before any dispute is processed if adding N items to the caller's current
+    /// open-dispute count would exceed the configured `per_payer_open` cap.
+    /// This shares the same counter as `create_dispute` so both paths are
+    /// guarded by the same window.
     pub fn batch_create_disputes(
         env: Env,
         disputes: Vec<CreateDisputeArgs>,
@@ -2425,6 +2431,27 @@ impl RefundManager {
         let effective_max = max_batch.min(MAX_DISPUTE_BATCH);
         if max_batch > MAX_DISPUTE_BATCH || disputes.len() > effective_max {
             return Err(Error::BatchTooLarge);
+        }
+
+        // Issue #1413: reject the whole batch up front if any single disputer
+        // would exceed their per-window open-dispute cap by filing N items at once.
+        let limits = Self::get_dispute_rate_limits(&env);
+        for args in disputes.iter() {
+            let open: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::PayerOpenDisputeCount(args.disputer.clone()))
+                .unwrap_or(0);
+            // Count how many items in *this* batch belong to the same disputer.
+            let mut batch_count: u32 = 0;
+            for a in disputes.iter() {
+                if a.disputer == args.disputer {
+                    batch_count = batch_count.saturating_add(1);
+                }
+            }
+            if open.saturating_add(batch_count) > limits.per_payer_open {
+                return Err(Error::RateLimitExceeded);
+            }
         }
 
         let mut results: Vec<DisputeBatchItemResult> = vec![&env];

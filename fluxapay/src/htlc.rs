@@ -86,6 +86,9 @@ pub enum HtlcError {
     Expired = 7,
     /// `timeout_ledger` has not yet passed; refunds are not yet allowed.
     NotExpired = 8,
+    /// Issue #1412: preimage is empty or exceeds the maximum allowed length (64 bytes).
+    /// Valid range: 1..=64 bytes.
+    InvalidPreimage = 9,
 }
 
 #[contract]
@@ -158,6 +161,14 @@ impl Htlc {
     /// Releases the escrow to `claimant`, who must be the HTLC's `receiver`
     /// and must supply a `preimage` whose SHA-256 hash matches `hashlock`.
     /// Must happen strictly before `timeout_ledger`.
+    ///
+    /// # Preimage length
+    /// The `preimage` must be between 1 and 64 bytes inclusive.  An empty
+    /// preimage is rejected to prevent accidental claims against an HTLC whose
+    /// `hashlock` is the well-known SHA-256 of the empty string (`e3b0c44…`).
+    /// An oversized preimage (> 64 bytes) is rejected to bound instruction
+    /// budget consumption regardless of network conditions.
+    /// Returns `Err(HtlcError::InvalidPreimage)` for out-of-range lengths.
     pub fn claim_htlc(
         env: Env,
         htlc_id: String,
@@ -165,6 +176,17 @@ impl Htlc {
         preimage: Bytes,
     ) -> Result<(), HtlcError> {
         claimant.require_auth();
+
+        // Issue #1412: validate preimage length before any state reads.
+        // Empty preimage hashes to e3b0c44... (well-known); oversized preimage
+        // could exhaust the instruction budget.
+        const MAX_PREIMAGE_LEN: u32 = 64;
+        if preimage.len() == 0 {
+            return Err(HtlcError::InvalidPreimage);
+        }
+        if preimage.len() > MAX_PREIMAGE_LEN {
+            return Err(HtlcError::InvalidPreimage);
+        }
 
         let mut record = Self::load(&env, &htlc_id)?;
 
