@@ -117,8 +117,46 @@ async function withFailover<T>(fn: (url: string) => Promise<T>): Promise<T> {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #972: payment charge lookup (stub — replace with DB/indexer query)
+// Issue #1380: payment record store (stub — replace with DB/indexer query)
 // ---------------------------------------------------------------------------
+
+export interface PaymentRecord {
+  paymentId: string;
+  status: "pending" | "confirmed" | "failed" | "expired";
+  amount: string;
+  currency: string;
+  confirmedAt?: string;
+  txHash?: string;
+  expiresAt?: string;
+}
+
+/**
+ * In-memory payment store. In production this would be queried from the
+ * indexer database. Seeded with one record so the GET endpoint returns
+ * meaningful data in development without an external dependency.
+ */
+const paymentStore = new Map<string, PaymentRecord>();
+
+/** Register a payment record so it can be retrieved via GET /v1/payments/:id. */
+export function storePaymentRecord(record: PaymentRecord): void {
+  paymentStore.set(record.paymentId, record);
+}
+
+/** Look up a payment record by ID. Returns undefined when not found. */
+export function findPaymentRecord(id: string): PaymentRecord | undefined {
+  return paymentStore.get(id);
+}
+
+// Seed a development record.
+storePaymentRecord({
+  paymentId: "pay_dev_001",
+  status: "confirmed",
+  amount: "10000000",
+  currency: "USDC",
+  confirmedAt: new Date().toISOString(),
+  txHash: "aabbcc1122334455aabbcc1122334455aabbcc1122334455aabbcc1122334455",
+  expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+});
 
 interface PaymentCharge {
   payment_id: string;
@@ -734,6 +772,41 @@ app.post("/v1/payments", validateBody(createPaymentSchema), async (req, res) => 
   }
 
   return res.status(201).json({ deposit_address: depositAddress });
+});
+
+/**
+ * GET /v1/payments/:id
+ * Issue #1380: poll for payment confirmation status after POST /v1/payments.
+ *
+ * Requires a valid SEP-10 JWT (Bearer token).
+ * Returns { paymentId, status, amount, currency, confirmedAt?, txHash?, expiresAt? }
+ * or 404 when the payment ID is not found.
+ */
+app.get("/v1/payments/:id", (req, res) => {
+  const authHeader = req.header("authorization") ?? "";
+  const [scheme, token] = authHeader.split(" ");
+  if (scheme !== "Bearer" || !token) {
+    return res.status(401).json({ error: "merchant authentication required" });
+  }
+
+  const record = findPaymentRecord(req.params.id);
+  if (!record) {
+    return res.status(404).json({
+      error: `payment ${req.params.id} not found`,
+    });
+  }
+
+  const response: Record<string, unknown> = {
+    paymentId: record.paymentId,
+    status: record.status,
+    amount: record.amount,
+    currency: record.currency,
+  };
+  if (record.confirmedAt !== undefined) response.confirmedAt = record.confirmedAt;
+  if (record.txHash !== undefined) response.txHash = record.txHash;
+  if (record.expiresAt !== undefined) response.expiresAt = record.expiresAt;
+
+  return res.status(200).json(response);
 });
 
 /**

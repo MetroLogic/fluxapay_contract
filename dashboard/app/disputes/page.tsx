@@ -17,7 +17,7 @@ import { useCallback, useEffect, useState } from "react";
 
 // ------------------------------------------------------------------ types
 
-type DisputeStatusFilter = "" | "Open" | "Escalated" | "Resolved";
+type DisputeStatusFilter = "" | "Open" | "Reviewing" | "Escalated" | "Resolved" | "Rejected";
 
 interface DisputeRow {
   dispute_id: string;
@@ -37,6 +37,8 @@ interface DisputeRow {
 const STATUS_STYLES: Record<string, string> = {
   Open:
     "bg-yellow-100 text-yellow-800 border border-yellow-300 dark:bg-yellow-900/40 dark:text-yellow-200 dark:border-yellow-700",
+  Reviewing:
+    "bg-blue-100 text-blue-800 border border-blue-300 dark:bg-blue-900/40 dark:text-blue-200 dark:border-blue-700",
   UnderReview:
     "bg-blue-100 text-blue-800 border border-blue-300 dark:bg-blue-900/40 dark:text-blue-200 dark:border-blue-700",
   Resolved:
@@ -89,6 +91,8 @@ function formatAmount(raw: string | null): string {
 /** Map the filter button values to the status param the indexer expects. */
 function statusToParam(filter: DisputeStatusFilter): string {
   if (filter === "Escalated") return "Open";
+  if (filter === "Reviewing") return "Open";
+  if (filter === "Rejected") return "Resolved";
   return filter;
 }
 
@@ -97,8 +101,10 @@ function statusToParam(filter: DisputeStatusFilter): string {
 const FILTER_OPTIONS: Array<{ label: string; value: DisputeStatusFilter }> = [
   { label: "All", value: "" },
   { label: "Open", value: "Open" },
+  { label: "Reviewing", value: "Reviewing" },
   { label: "Escalated", value: "Escalated" },
   { label: "Resolved", value: "Resolved" },
+  { label: "Rejected", value: "Rejected" },
 ];
 
 export default function DisputesPage() {
@@ -156,11 +162,18 @@ export default function DisputesPage() {
 
       // Client-side filter for "Escalated" since the indexer status field is
       // "Open" for both open and escalated disputes; the `escalated` boolean
-      // distinguishes them.
+      // distinguishes them. "Reviewing" matches UnderReview/Reviewing statuses.
+      // "Rejected" is a sub-status of "Resolved".
       if (statusFilter === "Escalated") {
         rows = rows.filter((d) => d.escalated === true);
       } else if (statusFilter === "Open") {
-        rows = rows.filter((d) => d.escalated !== true);
+        rows = rows.filter((d) => d.escalated !== true && d.status === "Open");
+      } else if (statusFilter === "Reviewing") {
+        rows = rows.filter(
+          (d) => d.status === "Reviewing" || d.status === "UnderReview",
+        );
+      } else if (statusFilter === "Rejected") {
+        rows = rows.filter((d) => d.status === "Rejected");
       }
 
       setDisputes(rows);

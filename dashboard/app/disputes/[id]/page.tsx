@@ -60,6 +60,10 @@ export default function DisputeDetailPage({ params }: { params: { id: string } }
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [textResponse, setTextResponse] = useState("");
+  const [submittingText, setSubmittingText] = useState(false);
+  const [textResponseError, setTextResponseError] = useState<string | null>(null);
+  const [textResponseSuccess, setTextResponseSuccess] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const sourceRef = useRef<EventSource | null>(null);
 
@@ -143,12 +147,50 @@ export default function DisputeDetailPage({ params }: { params: { id: string } }
     }
   }, [apiUrl, disputeId, getToken, fetchEvidence]);
 
+  // Issue #1386: submit a text response (calls the backend which forwards to the contract).
+  const handleSubmitTextResponse = useCallback(async () => {
+    const token = getToken();
+    if (!token) {
+      setTextResponseError("Connect your merchant wallet to submit a response.");
+      return;
+    }
+    const message = textResponse.trim();
+    if (!message) {
+      setTextResponseError("Response text cannot be empty.");
+      return;
+    }
+    setSubmittingText(true);
+    setTextResponseError(null);
+    setTextResponseSuccess(false);
+    try {
+      const resp = await fetch(
+        `${apiUrl}/v1/disputes/${encodeURIComponent(disputeId)}/respond`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ message }),
+        },
+      );
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+        throw new Error((body as { error?: string }).error ?? `HTTP ${resp.status}`);
+      }
+      setTextResponse("");
+      setTextResponseSuccess(true);
+    } catch (err: unknown) {
+      setTextResponseError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmittingText(false);
+    }
+  }, [apiUrl, disputeId, getToken, textResponse]);
+
   useEffect(() => {
     const token = getToken();
     if (!token) {
       setError("Connect your merchant wallet to view live dispute updates.");
-      return;
-    }
 
     const url = `${apiUrl}/v1/events/stream?dispute_id=${encodeURIComponent(disputeId)}&token=${encodeURIComponent(token)}`;
     const source = new EventSource(url);
@@ -257,10 +299,43 @@ export default function DisputeDetailPage({ params }: { params: { id: string } }
             </ul>
           )}
 
-          {/* Issue #1161: Merchant response — evidence upload */}
+          {/* Issue #1386: Merchant text response */}
           <div className="mt-4 border-t border-gray-100 pt-3 dark:border-gray-700">
             <h3 className="mb-2 text-xs font-semibold text-gray-600 dark:text-gray-400">
-              Submit a response
+              Submit a text response
+            </h3>
+            {textResponseError && (
+              <p role="alert" className="mb-2 text-sm text-red-600 dark:text-red-400">
+                {textResponseError}
+              </p>
+            )}
+            {textResponseSuccess && (
+              <p role="status" className="mb-2 text-sm text-green-600 dark:text-green-400">
+                Response submitted successfully.
+              </p>
+            )}
+            <textarea
+              value={textResponse}
+              onChange={(e) => setTextResponse(e.target.value)}
+              rows={3}
+              placeholder="Describe your position, provide context, or reference evidence…"
+              aria-label="Merchant response text"
+              className="mb-2 w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-700 placeholder-gray-400 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200 dark:placeholder-gray-500"
+            />
+            <button
+              type="button"
+              onClick={() => void handleSubmitTextResponse()}
+              disabled={submittingText || textResponse.trim().length === 0}
+              className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+            >
+              {submittingText ? "Submitting…" : "Submit response"}
+            </button>
+          </div>
+
+          {/* Issue #1161: Merchant file evidence upload */}
+          <div className="mt-4 border-t border-gray-100 pt-3 dark:border-gray-700">
+            <h3 className="mb-2 text-xs font-semibold text-gray-600 dark:text-gray-400">
+              Upload evidence file
             </h3>
             {uploadError && (
               <p role="alert" className="mb-2 text-sm text-red-600 dark:text-red-400">
