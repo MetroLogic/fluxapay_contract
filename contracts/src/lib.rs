@@ -20,3 +20,6 @@ pub use types::*;
 
 #[cfg(test)]
 mod subscription_lifecycle_test;
+
+#[cfg(test)]
+mod htlc_test;
