@@ -442,3 +442,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1317 -->
 - #1317: fix: auth_test.rs, integration_test.rs, and merchant_registry_test.rs pass 5 args to register_merchant which now takes 6
+
+<!-- handsoff-issue-1318 -->
+- #1318: fix: payment_link_test.rs passes 8 args to create_link which now takes 9
