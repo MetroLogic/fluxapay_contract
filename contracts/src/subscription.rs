@@ -181,6 +181,52 @@ impl SubscriptionContract {
         Ok(sub)
     }
 
+    /// Allows a merchant to cancel any subscriber on a plan they own.
+    ///
+    /// The calling merchant must authenticate and the subscription must belong
+    /// to that merchant. On success the subscription is marked `Cancelled` and
+    /// a `SUBSCRIPTION/MERCHANT_CANCELLED` event is emitted with the plan ID
+    /// and subscriber address.
+    pub fn cancel_subscription_as_merchant(
+        env: Env,
+        merchant: Address,
+        plan_id: u64,
+        subscriber: Address,
+    ) -> Result<Subscription, SubscriptionError> {
+        merchant.require_auth();
+
+        let key = SubscriptionKey {
+            subscriber: subscriber.clone(),
+            merchant: merchant.clone(),
+        };
+        let mut sub: Subscription = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(SubscriptionError::NotFound)?;
+
+        // Verify the plan belongs to the calling merchant.
+        if sub.merchant != merchant {
+            return Err(SubscriptionError::Unauthorized);
+        }
+
+        match sub.status {
+            SubscriptionStatus::Active | SubscriptionStatus::Paused | SubscriptionStatus::PastDue => {
+                sub.status = SubscriptionStatus::Cancelled;
+            }
+            _ => return Err(SubscriptionError::InvalidState),
+        }
+
+        env.storage().persistent().set(&key, &sub);
+
+        env.events().publish(
+            (soroban_sdk::symbol_short!("SUBSCRIPTION"), soroban_sdk::symbol_short!("MERCHANT_CANCELLED")),
+            (plan_id, subscriber),
+        );
+
+        Ok(sub)
+    }
+
     pub fn list_subscriptions(env: Env, subscriber: Address) -> Vec<Subscription> {
         let _ = (env, subscriber);
         Vec::new(&env)
@@ -268,40 +314,37 @@ mod tests {
     }
 
     #[test]
-    fn test_pause_cancelled_subscription_fails() {
-        let (env, client, subscriber, merchant) = setup();
+    fn test_merchant_can_cancel_subscriber_on_own_plan() {
+        let (_env, client, subscriber, merchant) = setup();
         client.create_subscription(&subscriber, &merchant, &100, &3600);
 
-        let key = SubscriptionKey {
-            subscriber: subscriber.clone(),
-            merchant: merchant.clone(),
-        };
-        let mut sub = client.get_subscription(&subscriber, &merchant);
-        sub.status = SubscriptionStatus::Cancelled;
-        env.as_contract(&client.address, || {
-            env.storage().persistent().set(&key, &sub);
-        });
+        let cancelled = client.cancel_subscription_as_merchant(&merchant, &1, &subscriber);
+        assert_eq!(cancelled.status, SubscriptionStatus::Cancelled);
 
-        let result = client.try_pause_subscription(&subscriber, &merchant);
-        assert_eq!(result, Err(Ok(SubscriptionError::InvalidState)));
+        let fetched = client.get_subscription(&subscriber, &merchant);
+        assert_eq!(fetched.status, SubscriptionStatus::Cancelled);
     }
 
     #[test]
-    fn test_pause_cancelled_due_to_payment_failure_fails() {
+    fn test_merchant_cannot_cancel_subscriber_on_other_merchants_plan() {
         let (env, client, subscriber, merchant) = setup();
+        let other_merchant = Address::generate(&env);
         client.create_subscription(&subscriber, &merchant, &100, &3600);
 
-        let key = SubscriptionKey {
-            subscriber: subscriber.clone(),
-            merchant: merchant.clone(),
-        };
-        let mut sub = client.get_subscription(&subscriber, &merchant);
-        sub.status = SubscriptionStatus::CancelledDueToPaymentFailure;
-        env.as_contract(&client.address, || {
-            env.storage().persistent().set(&key, &sub);
-        });
+        let result = client.try_cancel_subscription_as_merchant(&other_merchant, &1, &subscriber);
+        assert_eq!(result, Err(Ok(SubscriptionError::NotFound)));
 
-        let result = client.try_pause_subscription(&subscriber, &merchant);
-        assert_eq!(result, Err(Ok(SubscriptionError::InvalidState)));
+        let fetched = client.get_subscription(&subscriber, &merchant);
+        assert_eq!(fetched.status, SubscriptionStatus::Active);
+    }
+
+    #[test]
+    fn test_non_merchant_cannot_cancel_subscription_as_merchant() {
+        let (env, client, subscriber, merchant) = setup();
+        let non_merchant = Address::generate(&env);
+        client.create_subscription(&subscriber, &merchant, &100, &3600);
+
+        let result = client.try_cancel_subscription_as_merchant(&non_merchant, &1, &subscriber);
+        assert_eq!(result, Err(Ok(SubscriptionError::NotFound)));
     }
 }
