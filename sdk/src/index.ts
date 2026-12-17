@@ -744,38 +744,7 @@ export const FLUXAPAY_CONTRACT_ERROR_MAP: Record<number, string> = {
   67: "InputTooLong",
   68: "TimelockNotExpired",
   69: "InvalidEvidenceCid",
-  70: "MuxedAccountMismatch",
-  71: "TreasuryMultisigNotConfigured",
-  72: "NotAuthorizedTreasurySigner",
-  73: "TreasuryProposalNotFound",
-  74: "TreasuryProposalAlreadyExecuted",
-  75: "TreasuryProposalCancelled",
-  76: "TreasuryTimelockNotExpired",
-  77: "TreasuryProposalExpired",
-  78: "TreasuryAlreadyApproved",
-  79: "TreasuryInsufficientApprovals",
-  80: "InvalidTreasuryThreshold",
-  81: "InsufficientTokenTreasuryBalance",
-  82: "TrialActive",
-  83: "TrialTooLong",
-  84: "InvalidPaymentLink",
-  85: "KycLimitExceeded",
-  88: "OracleStale",
-  89: "DepositAddressInUse",
-  86: "LinkAlreadyUsed",
-  87: "InvalidMerkleLeafCount",
-  88: "MerkleDistributionNotFound",
-  89: "MerkleAlreadyClaimed",
-  90: "InvalidMerkleProof",
-  91: "MerkleDistributionExpired",
-  92: "MerkleDistributionNotExpired",
-  93: "MerkleDistributionAlreadyDefunded",
-  94: "TreasuryExceedsSingleAdminThreshold",
-  95: "ExceedsTierSingleLimit",
-  96: "ExceedsTierMonthlyLimit",
-  87: "InvalidVersion",
-  88: "InvalidRetryTarget",
-  89: "TipExceedsMax",
+  70: "UnapprovedRouter",
   404: "PaymentNotFound",
   405: "RefundNotFound",
   406: "InvalidAmount",
@@ -2647,9 +2616,8 @@ export class FluxapayClient {
    * have agreed on a settlement amount off-chain and submit their Ed25519
    * signatures over `SHA-256(dispute_id || settlement_amount_le16)`.
    *
-   * Wraps `RefundManager::settle_dispute_collaboratively`. Note: bindings
-   * for this entry point haven't been regenerated yet (TODO: `npm run
-   * generate`), so this calls through `this.contract` untyped.
+   * Wraps `RefundManager::settle_dispute_collaboratively` via the typed
+   * generated client binding (issue #1270).
    *
    * @returns The refund ID created for the settlement.
    * @throws {FluxapayError} If the contract operation fails or returns an error.
@@ -2663,7 +2631,7 @@ export class FluxapayClient {
     signatureMerchant: Buffer;
   }): Promise<string> {
     return withMappedContractError(async () => {
-      const tx = await (this.contract as any).settle_dispute_collaboratively({
+      const tx = await this.contract.settle_dispute_collaboratively({
         dispute_id: params.disputeId,
         settlement_amount: params.settlementAmount,
         buyer_pubkey: params.buyerPubkey,
@@ -2684,7 +2652,7 @@ export class FluxapayClient {
   async getCollaborativeSettlement(disputeId: string): Promise<CollaborativeSettlement | null> {
     try {
       return await withMappedContractError(async () => {
-        const tx = await (this.contract as any).get_collaborative_settlement({
+        const tx = await this.contract.get_collaborative_settlement({
           dispute_id: disputeId,
         });
         return tx.result;
@@ -2703,9 +2671,8 @@ export class FluxapayClient {
    * charged immediately. Throws a mapped `InvalidStatusTransition` error if
    * the subscription is Cancelled/Expired (not currently billable).
    *
-   * Wraps `RefundManager::submit_usage_metrics`. Note: bindings for this
-   * entry point haven't been regenerated yet (TODO: `npm run generate`),
-   * so this calls through `this.contract` untyped.
+   * Wraps `RefundManager::submit_usage_metrics` via the typed generated
+   * client binding (issue #1270).
    * @throws {FluxapayError} If the contract operation fails or returns an error.
    */
   async submitUsageMetrics(params: {
@@ -2716,7 +2683,7 @@ export class FluxapayClient {
     caller: string;
   }): Promise<void> {
     return withMappedContractError(async () => {
-      const tx = await (this.contract as any).submit_usage_metrics({
+      const tx = await this.contract.submit_usage_metrics({
         operator: params.caller,
         subscription_id: params.subscriptionId,
         units_used: params.units,
@@ -2738,7 +2705,7 @@ export class FluxapayClient {
     toTimestamp: number,
   ): Promise<UsageMetrics[]> {
     return withMappedContractError(async () => {
-      const tx = await (this.contract as any).get_usage_metrics({
+      const tx = await this.contract.get_usage_metrics({
         subscription_id: subscriptionId,
         from_timestamp: BigInt(fromTimestamp),
         to_timestamp: BigInt(toTimestamp),
@@ -3790,153 +3757,4 @@ export {
   type GasEstimate,
   type GasOperation,
 } from "./contracts/gas-estimator.js";
-export {
-  AdminOpsClient,
-  type AdminOpsConfig,
-  type AdminAction,
-  type FeeSplitConfig,
-} from "./contracts/admin-ops.js";
-export {
-  verifyReceipt,
-  buildPaymentReceipt,
-  buildReceiptMessage,
-  buildReceiptUrl,
-  formatReceiptAmount,
-  signReceiptProof,
-  DEFAULT_RECEIPT_BASE_URL,
-  type PaymentReceipt,
-  type ReceiptSignedFields,
-  type BuildPaymentReceiptParams,
-} from "./receipt.js";
-
-// Issue #765: Export typed event payload interfaces, events namespace, and parseFluxapayEvent helper
-export * as events from "./events.js";
-export {
-  parseFluxapayEvent,
-  type FluxapayEvent,
-  type BaseFluxapayEvent,
-  type RawEventInput,
-  type PaymentCreatedEvent,
-  type PaymentCreatedPayload,
-  type PaymentConfirmedEvent,
-  type PaymentConfirmedPayload,
-  type PaymentVerifiedEvent,
-  type PaymentVerifiedPayload,
-  type PaymentSettledEvent,
-  type PaymentSettledPayload,
-  type PaymentCancelledEvent,
-  type PaymentCancelledPayload,
-  type PaymentExpiredEvent,
-  type PaymentExpiredPayload,
-  type PaymentPartiallyPaidEvent,
-  type PaymentPartiallyPaidPayload,
-  type PaymentOverpaidEvent,
-  type PaymentOverpaidPayload,
-  type PaymentFailedEvent,
-  type PaymentFailedPayload,
-  type RefundRequestedEvent,
-  type RefundRequestedPayload,
-  type RefundCreatedEvent,
-  type RefundCreatedPayload,
-  type RefundProcessedEvent,
-  type RefundProcessedPayload,
-  type RefundCompletedEvent,
-  type RefundCompletedPayload,
-  type RefundRejectedEvent,
-  type RefundRejectedPayload,
-  type DisputeCreatedEvent,
-  type DisputeCreatedPayload,
-  type DisputeReviewedEvent,
-  type DisputeReviewedPayload,
-  type DisputeResolvedEvent,
-  type DisputeResolvedPayload,
-  type DisputeRejectedEvent,
-  type DisputeRejectedPayload,
-  type DisputeEscalatedEvent,
-  type DisputeEscalatedPayload,
-  type DisputeBondReturnedEvent,
-  type DisputeBondReturnedPayload,
-  type DisputeBondForfeitedEvent,
-  type DisputeBondForfeitedPayload,
-  type MerchantRegisteredEvent,
-  type MerchantRegisteredPayload,
-  type MerchantUpdatedEvent,
-  type MerchantUpdatedPayload,
-  type MerchantVerifiedEvent,
-  type MerchantVerifiedPayload,
-  type MerchantSuspendedEvent,
-  type MerchantSuspendedPayload,
-  type MerchantReinstatedEvent,
-  type MerchantReinstatedPayload,
-  type KycTierUpgradedEvent,
-  type KycTierUpgradedPayload,
-  type LinkCreatedEvent,
-  type LinkCreatedPayload,
-  type LinkUsedEvent,
-  type LinkUsedPayload,
-  type LinkDeactivatedEvent,
-  type LinkDeactivatedPayload,
-  type LinkExpiredEvent,
-  type LinkExpiredPayload,
-  type LinkViewedEvent,
-  type LinkViewedPayload,
-  type SubscriptionCreatedEvent,
-  type SubscriptionCreatedPayload,
-  type SubscriptionChargedEvent,
-  type SubscriptionChargedPayload,
-  type SubscriptionCancelledEvent,
-  type SubscriptionCancelledPayload,
-  type SubscriptionExpiredEvent,
-  type SubscriptionExpiredPayload,
-  type StreamCreatedEvent,
-  type StreamCreatedPayload,
-  type StreamToppedUpEvent,
-  type StreamToppedUpPayload,
-  type StreamWithdrawnEvent,
-  type StreamWithdrawnPayload,
-  type StreamCancelledEvent,
-  type StreamCancelledPayload,
-  type StreamPausedEvent,
-  type StreamPausedPayload,
-  type StreamResumedEvent,
-  type StreamResumedPayload,
-  type StreamRateUpdatedEvent,
-  type StreamRateUpdatedPayload,
-  type StreamRateDecreasedEvent,
-  type StreamRateDecreasedPayload,
-  type StreamMilestoneApprovedEvent,
-  type StreamMilestoneApprovedPayload,
-  type StreamDestinationSetEvent,
-  type StreamDestinationSetPayload,
-  type StreamClosedEvent,
-  type StreamClosedPayload,
-  type RateUpdatedEvent,
-  type RateUpdatedPayload,
-  type RoleGrantedEvent,
-  type RoleGrantedPayload,
-  type RoleRevokedEvent,
-  type RoleRevokedPayload,
-  type AdminTransferProposedEvent,
-  type AdminTransferProposedPayload,
-  type AdminTransferCompletedEvent,
-  type AdminTransferCompletedPayload,
-  type AdminTransferCancelledEvent,
-  type AdminTransferCancelledPayload,
-  type FeeSplitUpdatedEvent,
-  type FeeSplitUpdatedPayload,
-  type TreasuryWithdrawnEvent,
-  type TreasuryWithdrawnPayload,
-  type ContractUpgradedEvent,
-  type ContractUpgradedPayload,
-  type InvoiceCreatedEvent,
-  type InvoiceCreatedPayload,
-  type InvoicePaidEvent,
-  type InvoicePaidPayload,
-  type InvoiceOverdueEvent,
-  type InvoiceOverduePayload,
-  type SwapExecutedEvent,
-  type SwapExecutedPayload,
-  type UnknownFluxapayEvent,
-} from "./events.js";
-
 

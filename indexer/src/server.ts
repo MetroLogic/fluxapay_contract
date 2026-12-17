@@ -1,16 +1,18 @@
 import express, { type Request, type Response, type NextFunction } from "express";
-import { createHash } from "crypto";
+import { createHash, randomBytes } from "crypto";
 import * as dotenv from "dotenv";
 import { z } from "zod";
 import { Database } from "./database";
 import {
   getPlatformEd25519PublicKey,
   registerWebhookRoutes,
+  startWebhookRetryDaemon,
   WebhookStore,
 } from "./webhooks";
 import { getCachedRate } from "./fx-rate-cache";
 import { createRateLimitMiddleware } from "./rate-limit";
 import { anchorEvidenceHash, parseEvidenceMultipart, pinEvidence } from "./evidence";
+import {
   extractApiKey,
   getKeyMerchantId,
   getKeyScopes,
@@ -19,8 +21,42 @@ import { anchorEvidenceHash, parseEvidenceMultipart, pinEvidence } from "./evide
   requireScope,
 } from "./auth/api-key";
 import { requireSEP10Auth } from "./auth/middleware";
+import { loadSEP10AuthConfig, type SEP10AuthConfig } from "./auth/config";
+import { SettlementService } from "./settlement";
 
 dotenv.config();
+
+const PAYMENT_AMOUNT_DECIMALS = 7;
+
+// Issue #1163: per-merchant settings held by the running server. These are
+// process-local until a durable merchant settings table is added; the dashboard
+// endpoints below are authenticated with the merchant's SEP-10 JWT.
+interface MerchantApiKeyRecord {
+  id: string;
+  label: string;
+  masked_key: string;
+  lifetime_days: number;
+  created_at: string;
+  expires_at: string;
+}
+interface MerchantSettings {
+  webhook_signing_key: string;
+  fee_recipient: string | null;
+  api_keys: MerchantApiKeyRecord[];
+}
+const merchantSettings = new Map<string, MerchantSettings>();
+function settingsFor(merchantId: string): MerchantSettings {
+  let settings = merchantSettings.get(merchantId);
+  if (!settings) {
+    settings = {
+      webhook_signing_key: randomBytes(32).toString("base64url"),
+      fee_recipient: null,
+      api_keys: [],
+    };
+    merchantSettings.set(merchantId, settings);
+  }
+  return settings;
+}
 
 export type ReplayDLQHandler = () => Promise<{ attempted: number; succeeded: number; failed: number }>;
 
@@ -38,7 +74,24 @@ export type EventReplayHandler = (
   onProgress?: (progress: ReplayProgressUpdate) => void,
 ) => Promise<{ processed: number; stored: number; skipped_duplicates?: number; total: number }>;
 
-  return { start, endExclusive: new Date(end.getTime() + 86_400_000) };
+async function checkSorobanRpcEndpoint(endpoint: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3_000);
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }),
+      signal: controller.signal,
+    });
+    if (!response.ok) return false;
+    const body = (await response.json()) as { result?: { status?: unknown } };
+    return body.result?.status === "healthy";
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function asInteger(value: unknown): bigint {
@@ -294,9 +347,16 @@ function formatUsdc(stroops: string | number | bigint): string {
 export function createServer(
   database: Database,
   replayDlqHandler?: ReplayDLQHandler,
-  sep10AuthConfig: SEP10AuthConfig = loadSEP10AuthConfig()
+  sep10AuthConfig: SEP10AuthConfig = loadSEP10AuthConfig(),
+  eventReplayHandler?: EventReplayHandler,
+  rpcReadinessCheck: () => Promise<boolean> = () =>
+    checkSorobanRpcEndpoint(
+      process.env.SOROBAN_RPC_URL || "http://localhost:8000/soroban/rpc"
+    )
 ) {
   const app = express();
+  const sep10Config = sep10AuthConfig;
+  const settlementService = new SettlementService(database);
   app.use(express.json());
 
   // Issue #817: rate limit ALL routes (auth gets a stricter per-IP budget).
@@ -351,6 +411,48 @@ export function createServer(
   );
 
   app.get(
+    "/v1/merchant/settlements/:paymentId",
+    requireSEP10Auth(sep10Config),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const merchantId = req.auth?.merchant_id || req.auth?.sub;
+        if (!merchantId) {
+          res.status(401).json({ error: "Authentication required" });
+          return;
+        }
+
+        let settlement = await database.getSettlement(req.params.paymentId);
+        if (
+          !settlement ||
+          (settlement.merchantId !== merchantId &&
+            !sep10Config.adminAccounts.has(req.auth!.sub))
+        ) {
+          res.status(404).json({ error: "Settlement not found" });
+          return;
+        }
+
+        if (settlement.status === "awaiting_user" || settlement.status === "pending") {
+          settlement =
+            (await settlementService.resume(req.params.paymentId)) ?? settlement;
+        }
+
+        res.status(200).json({
+          payment_id: settlement.paymentId,
+          status: settlement.status,
+          anchor_transaction_id: settlement.anchorTxnId,
+          interactive_url: settlement.status === "awaiting_user"
+            ? settlement.interactiveUrl ?? null
+            : null,
+          amount: settlement.amount,
+          currency: settlement.currency,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  app.get(
     "/v1/disputes/:id/evidence",
     requireSEP10Auth(sep10Config),
     async (req: Request, res: Response) => {
@@ -367,18 +469,24 @@ export function createServer(
     },
   );
 
-  // GET /health - Public endpoint checking database connection
+  // Liveness only: dependency failures must not trigger a process restart.
   app.get("/health", async (_req: Request, res: Response) => {
-    try {
-      const health = await database.checkHealth();
-      if (health.healthy) {
-        res.status(200).json({ status: "healthy", database: "connected" });
-      } else {
-        res.status(503).json({ status: "unhealthy", database: "disconnected", error: health.details });
-      }
-    } catch (error: any) {
-      res.status(503).json({ status: "unhealthy", database: "disconnected", error: error.message || String(error) });
-    }
+    res.status(200).json({ status: "alive" });
+  });
+
+  app.get("/ready", async (_req: Request, res: Response) => {
+    const [databaseHealthy, rpcHealthy] = await Promise.all([
+      database.checkHealth().then((health) => health.healthy).catch(() => false),
+      rpcReadinessCheck().catch(() => false),
+    ]);
+    const ready = databaseHealthy && rpcHealthy;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? "ready" : "not_ready",
+      checks: {
+        database: databaseHealthy ? "available" : "unavailable",
+        rpc: rpcHealthy ? "available" : "unavailable",
+      },
+    });
   });
 
   // Merchant onboarding is scoped to the merchant in the authenticated SEP-10 token.
@@ -453,8 +561,6 @@ export function createServer(
           res.status(401).json({ error: "Merchant API key authentication required" });
           return;
         }
-
-  const sep10Config = loadSEP10AuthConfig();
 
   // Issue #855: Real-time event streaming via Server-Sent Events (SSE)
   const sseHandler = async (req: Request, res: Response): Promise<void> => {
@@ -574,6 +680,169 @@ export function createServer(
     },
   );
 
+  // Issue #1162: merchant refund view. Authenticated with the merchant's
+  // SEP-10 JWT (the same token the dashboard stores in `fluxapay_jwt`).
+  app.get(
+    "/v1/merchant/refunds",
+    requireSEP10Auth(sep10Config),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const status = typeof req.query.status === "string" ? req.query.status : undefined;
+        const limit =
+          typeof req.query.limit === "string" ? Number.parseInt(req.query.limit, 10) : 100;
+        if (!Number.isFinite(limit) || limit < 1 || limit > 500) {
+          res.status(400).json({ error: "Invalid limit (expected 1-500)" });
+          return;
+        }
+        const rows = await database.getRefundsByMerchant(req.auth!.sub, limit);
+        const refunds = rows
+          .map((row: any) => ({
+            refund_id: String(row.refund_id),
+            payment_id: String(row.payment_id),
+            amount_usdc: formatUsdc(row.amount),
+            // Refund events do not carry a fee; the fee shown is the fee on
+            // the original payment, which is the fee withheld on refund.
+            fee_usdc: formatUsdc(row.fee_amount ?? 0),
+            status: String(row.status ?? "unknown"),
+            created_at: row.created_at?.toISOString?.() ?? null,
+          }))
+          .filter((refund) =>
+            status ? refund.status.toLowerCase() === status.toLowerCase() : true,
+          );
+        res.status(200).json({ refunds });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  // Issue #1164: settlement history, treasury balance, and fiat payout status.
+  app.get(
+    "/v1/merchant/settlements",
+    requireSEP10Auth(sep10Config),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const rows = await database.getSettlementsByMerchant(req.auth!.sub);
+        let treasuryStroops = 0n;
+        const settlements = rows.map((row: any) => {
+          const stroops = BigInt(row.amount ?? 0);
+          const status = String(row.status ?? "unknown");
+          // Pending/failed payouts represent value still held in treasury.
+          if (
+            status === "pending" ||
+            status === "awaiting_user" ||
+            status === "failed"
+          ) {
+            treasuryStroops += stroops;
+          }
+          return {
+            payment_id: String(row.payment_id),
+            amount_usdc: formatUsdc(stroops),
+            status,
+            fiat_amount: row.fiat_amount == null ? null : String(row.fiat_amount),
+            fiat_currency: row.fiat_currency == null ? null : String(row.fiat_currency),
+            created_at: row.created_at?.toISOString?.() ?? null,
+            settled_at: row.settled_at?.toISOString?.() ?? null,
+          };
+        });
+        res.status(200).json({
+          treasury_balance_usdc: formatUsdc(treasuryStroops),
+          payout_status:
+            settlements.find((item) => item.status === "failed")?.status ??
+            settlements.find((item) => item.status === "awaiting_user")?.status ??
+            settlements.find((item) => item.status === "pending")?.status ??
+            (settlements.length > 0 ? "fiat_sent" : "no_settlements"),
+          settlements,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  // Issue #1163: merchant settings, webhook key rotation, fee recipient, and
+  // API key lifecycle. All routes use the merchant's SEP-10 JWT.
+  app.get(
+    "/v1/merchant/settings",
+    requireSEP10Auth(sep10Config),
+    (req: Request, res: Response) => {
+      const settings = settingsFor(req.auth!.sub);
+      res.status(200).json({
+        webhook_signing_key: settings.webhook_signing_key,
+        fee_recipient: settings.fee_recipient,
+        api_keys: settings.api_keys,
+      });
+    },
+  );
+
+  app.post(
+    "/v1/merchant/settings/webhook-key/rotate",
+    requireSEP10Auth(sep10Config),
+    (req: Request, res: Response) => {
+      const settings = settingsFor(req.auth!.sub);
+      settings.webhook_signing_key = randomBytes(32).toString("base64url");
+      // The new key is also consumed by META_TX_FUNCTIONS.rotateWebhookKey
+      // relayers; see docs/sponsored-meta-transactions.md.
+      res.status(200).json({ webhook_signing_key: settings.webhook_signing_key });
+    },
+  );
+
+  app.put(
+    "/v1/merchant/settings/fee-recipient",
+    requireSEP10Auth(sep10Config),
+    (req: Request, res: Response) => {
+      const feeRecipient = req.body?.fee_recipient;
+      if (typeof feeRecipient !== "string" || feeRecipient.trim().length === 0) {
+        res.status(400).json({ error: "fee_recipient is required" });
+        return;
+      }
+      const settings = settingsFor(req.auth!.sub);
+      settings.fee_recipient = feeRecipient.trim();
+      res.status(200).json({ fee_recipient: settings.fee_recipient });
+    },
+  );
+
+  app.post(
+    "/v1/merchant/api-keys",
+    requireSEP10Auth(sep10Config),
+    (req: Request, res: Response) => {
+      const label = typeof req.body?.label === "string" ? req.body.label.trim() : "";
+      const lifetimeDays = Number(req.body?.lifetime_days ?? 30);
+      if (!label || !Number.isInteger(lifetimeDays) || lifetimeDays < 1 || lifetimeDays > 365) {
+        res.status(400).json({ error: "label and lifetime_days (1-365) are required" });
+        return;
+      }
+      const settings = settingsFor(req.auth!.sub);
+      const value = randomBytes(32).toString("base64url");
+      const record: MerchantApiKeyRecord = {
+        id: randomBytes(8).toString("hex"),
+        label,
+        masked_key: `${value.slice(0, 6)}…${value.slice(-4)}`,
+        lifetime_days: lifetimeDays,
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + lifetimeDays * 86_400_000).toISOString(),
+      };
+      settings.api_keys.push(record);
+      // The full key is returned only once, on creation.
+      res.status(201).json({ ...record, api_key: value });
+    },
+  );
+
+  app.delete(
+    "/v1/merchant/api-keys/:id",
+    requireSEP10Auth(sep10Config),
+    (req: Request, res: Response) => {
+      const settings = settingsFor(req.auth!.sub);
+      const index = settings.api_keys.findIndex((key) => key.id === req.params.id);
+      if (index < 0) {
+        res.status(404).json({ error: "API key not found" });
+        return;
+      }
+      const [revoked] = settings.api_keys.splice(index, 1);
+      res.status(200).json({ revoked: revoked.id });
+    },
+  );
+
   // All subsequent routes require API-key authentication
   app.use(requireApiKey);
 
@@ -643,12 +912,13 @@ export function createServer(
 
   // Webhook test delivery and delivery history (Issues #808, #810, #854).
   app.use("/webhooks", requireScope("manage:webhooks"));
+  app.use("/v1/webhooks", requireScope("manage:webhooks"));
   registerWebhookRoutes(app, {
     store: new WebhookStore(database.getPool()),
-    merchantIdFromRequest: (req) =>
-      typeof req.header("x-merchant-id") === "string"
-        ? (req.header("x-merchant-id") as string)
-        : null,
+    merchantIdFromRequest: (req) => {
+      const apiKey = extractApiKey(req);
+      return apiKey ? getKeyMerchantId(apiKey) : null;
+    },
   });
 
   // Issue #785: GET /v1/payments
@@ -1138,8 +1408,17 @@ export async function startServer(
   port = parseInt(process.env.PORT || process.env.INDEXER_API_PORT || "3001", 10),
   replayDlqHandler?: ReplayDLQHandler,
   eventReplayHandler?: EventReplayHandler,
+  rpcReadinessCheck?: () => Promise<boolean>,
 ) {
-  const app = createServer(database, replayDlqHandler, eventReplayHandler);
+  const app = createServer(
+    database,
+    replayDlqHandler,
+    loadSEP10AuthConfig(),
+    eventReplayHandler,
+    rpcReadinessCheck,
+  );
+  // Issue #961: automatic webhook delivery retry with exponential backoff.
+  startWebhookRetryDaemon(new WebhookStore(database.getPool()));
   const server = app.listen(port, () => {
     console.log(`Indexer REST API listening on port ${port}`);
   });

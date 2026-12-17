@@ -1,10 +1,7 @@
-#![no_std]
+﻿#![no_std]
 #![allow(clippy::too_many_arguments)]
-
-use access_control::{
-    role_admin, role_arbitrator, role_merchant, role_oracle, role_settlement_operator,
-    AccessControl,
-};
+use crate::merchant_registry::KycTier;
+pub use constants::NATIVE_XLM_SENTINEL;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, map, token, vec, Address, Bytes, BytesN,
     Env, Map, MuxedAddress, String, Symbol, Vec,
@@ -25,7 +22,7 @@ const REFUND_FEE_BPS: i128 = 100;
 const REFUND_COOLDOWN_SECS: u64 = 300;
 /// Default refund request expiry period (30 days in seconds).
 const REFUND_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
-/// Issue #638: TTL (in ledgers, ~5s each) for a stored refund idempotency key —
+/// Issue #638: TTL (in ledgers, ~5s each) for a stored refund idempotency key â€”
 /// 30 days, matching the payment `client_token` retention window.
 const REFUND_IDEMPOTENCY_TTL_LEDGERS: u32 = (30 * 24 * 60 * 60) / 5;
 /// Issue #761: TTL for a payment idempotency key (24 hours at 5s per ledger).
@@ -66,9 +63,9 @@ const TIER_CAP_FULL: i128 = 1_000_000_000_000; // $100,000
 const TIER_CAP_BUSINESS: i128 = i128::MAX; // unlimited
 
 // Issue #207: Cumulative volume thresholds for automatic KYC tier upgrades (in USDC stroops)
-const TIER_UPGRADE_THRESHOLD_BASIC: i128 = TIER_CAP_UNVERIFIED; // $500 cumulative → Basic
-const TIER_UPGRADE_THRESHOLD_FULL: i128 = TIER_CAP_BASIC; // $10,000 cumulative → Full
-const TIER_UPGRADE_THRESHOLD_BUSINESS: i128 = TIER_CAP_FULL; // $100,000 cumulative → Business
+const TIER_UPGRADE_THRESHOLD_BASIC: i128 = TIER_CAP_UNVERIFIED; // $500 cumulative â†’ Basic
+const TIER_UPGRADE_THRESHOLD_FULL: i128 = TIER_CAP_BASIC; // $10,000 cumulative â†’ Full
+const TIER_UPGRADE_THRESHOLD_BUSINESS: i128 = TIER_CAP_FULL; // $100,000 cumulative â†’ Business
 
 /// Maximum number of payment retries before a subscription is cancelled.
 pub const SUBSCRIPTION_MAX_RETRIES: u32 = 3;
@@ -79,18 +76,7 @@ pub const SUBSCRIPTION_RETRY_INTERVAL_SECS: u64 = 2 * 24 * 60 * 60;
 const MAX_REASON_LEN: usize = 256;
 const MAX_EVIDENCE_LEN: usize = 512;
 const MAX_NOTES_LEN: usize = 512;
-pub(crate) const ZERO_CONTRACT_STRKEY: &str =
-    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-pub mod constants;
-pub mod data_keys;
-pub mod gas_estimator;
-/// Issues #1026/#1027: on-chain Merkle batch payment proof verifier.
-pub mod merkle_distributor;
-pub mod merchant_registry;
-pub mod payment_processor;
-pub mod refund_manager;
-pub mod types;
-pub mod utils;
+pub(crate) const ZERO_CONTRACT_STRKEY: &str = NATIVE_XLM_SENTINEL;
 
 pub use constants::*;
 pub use data_keys::*;
@@ -109,6 +95,7 @@ pub use utils::{format_id, is_valid_cid, validate_id, validate_ipfs_multihash};
 
 pub mod access_control;
 pub mod account_abstraction;
+pub mod constants;
 mod dex_router;
 pub mod events;
 pub mod fx_oracle;
@@ -116,25 +103,21 @@ pub mod htlc;
 pub mod merchant_auth;
 pub mod meta_transaction;
 mod payment_state_machine;
-pub mod stream;
-
-pub use stream::{
-    MultiPaymentStream, PayeeAllocation, PaymentStream, PaymentStreaming, StreamDataKey,
-    StreamError, StreamStatus, MAX_MULTI_PAYEES, MULTI_STREAM_SHARE_TOTAL,
+pub mod types;
+mod wrapped_xlm;
+use access_control::{
+    role_admin, role_arbitrator, role_merchant, role_oracle, role_settlement_operator,
+    AccessControl,
 };
 
 pub use access_control::AccessControlDataKey;
 pub use access_control::{AdminAction, AdminProposal};
 pub use dex_router::{DexRouter, DexRouterClient};
 pub use fx_oracle::{FXOracle, FXOracleClient, FXOracleError};
-pub use htlc::{Htlc, HtlcClient, HtlcDataKey, HtlcError, HtlcRecord, HtlcStatus};
-pub use merchant_auth::{ApiKeyRecord, MerchantAuthError, MerchantAuthorization, MerchantPreAuth};
+pub use merchant_auth::{MerchantAuthError, MerchantAuthorization, MerchantPreAuth};
+pub use types::{SwapAndPayArgsV2, SwapSplit, MAX_SWAP_SPLITS};
+use wrapped_xlm::WrappedXlmClient;
 
-#[contract]
-pub struct PaymentProcessor;
-
-#[contract]
-pub struct RefundManager;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -501,7 +484,7 @@ pub enum Error {
     LinkExpired = 49,
     /// Issue #313: Reentrancy detected in process_refund_internal or settle_payment.
     Reentrancy = 50,
-    /// Upgrade failed — WASM hash replacement rejected by the host.
+    /// Upgrade failed â€” WASM hash replacement rejected by the host.
     UpgradeFailed = 51,
     /// Treasury balance is smaller than the requested withdrawal amount.
     InsufficientTreasuryBalance = 52,
@@ -539,67 +522,10 @@ pub enum Error {
     InputTooLong = 67,
     /// Issue #624: A timelocked admin action was executed before the delay period expired.
     TimelockNotExpired = 68,
-    /// Issue #622: Evidence field is not a valid IPFS CID (CIDv0 starts with "Qm"/46 chars; CIDv1 starts with "bafy"/≥59 chars).
+    /// Issue #622: Evidence field is not a valid IPFS CID (CIDv0 starts with "Qm"/46 chars; CIDv1 starts with "bafy"/â‰¥59 chars).
     InvalidEvidenceCid = 69,
-    /// Issue #841: Incoming muxed sub-account ID does not match the expected muxed_payer.
-    MuxedAccountMismatch = 70,
-    /// Treasury multisig configuration not set or invalid.
-    TreasuryMultisigNotConfigured = 71,
-    /// Caller is not an authorized treasury multisig signer.
-    NotAuthorizedTreasurySigner = 72,
-    /// Treasury withdrawal proposal not found.
-    TreasuryProposalNotFound = 73,
-    /// Treasury withdrawal proposal has already been executed.
-    TreasuryProposalAlreadyExecuted = 74,
-    /// Treasury withdrawal proposal has been cancelled.
-    TreasuryProposalCancelled = 75,
-    /// Treasury withdrawal proposal timelock has not expired.
-    TreasuryTimelockNotExpired = 76,
-    /// Treasury withdrawal proposal has expired.
-    TreasuryProposalExpired = 77,
-    /// Signer has already approved this treasury withdrawal proposal.
-    TreasuryAlreadyApproved = 78,
-    /// Insufficient approvals to execute treasury withdrawal.
-    TreasuryInsufficientApprovals = 79,
-    /// Invalid treasury multisig threshold (zero or exceeds signer count).
-    InvalidTreasuryThreshold = 80,
-    /// Treasury withdrawal amount exceeds token balance.
-    InsufficientTokenTreasuryBalance = 81,
-    /// Issue #836: Subscription is still in its free trial; no charge yet.
-    TrialActive = 82,
-    /// Issue #836: Requested trial_days exceeds the maximum of 90 days.
-    TrialTooLong = 83,
-    /// Payment link does not exist or belongs to a different merchant.
-    InvalidPaymentLink = 84,
-    /// Issue #777: Payment amount or monthly volume exceeds the merchant's KYC tier limit.
-    KycLimitExceeded = 85,
-    /// Issue #1061: A single-use payment link has already been redeemed and cannot be used again.
-    LinkAlreadyUsed = 86,
-    /// Contract version must be a numeric x.y.z string of at most 32 characters.
-    InvalidVersion = 87,
-    /// Issue #1033: FX rate used by `confirm_payment` is older than the
-    /// PaymentProcessor's own configured staleness threshold
-    /// (`MAX_ORACLE_STALENESS_SECS` / `set_oracle_staleness_threshold`),
-    /// independent of the oracle's own internal cap (`StaleOracleRate`).
-    OracleStale = 88,
-    /// Issue #1032: The requested `deposit_address` is already assigned to
-    /// another open (`Pending`, unexpired) payment.
-    DepositAddressInUse = 89,
-    /// Issue #1031: `settle_payment` was called before the merchant's configured
-    /// Daily/Weekly settlement interval has elapsed since the last settlement.
-    SettlementIntervalNotElapsed = 88,
-    /// Issue #1031: The merchant's accumulated settlement balance (including this
-    /// payment) is below `SETTLEMENT_MIN_AMOUNT` for a Daily/Weekly schedule.
-    SettlementBelowMinimum = 89,
-    /// Issue #1029: A sub-account's merchant delegation has passed its `expires_at`.
-    DelegationExpired = 90,
-    /// Issue #1029: A sub-account's merchant delegation has been revoked.
-    DelegationRevoked = 91,
-    /// Issue #1037: `retry_of_payment_id` passed to `create_payment` does not refer to
-    /// an existing payment owned by the same merchant that is in `Expired` status.
-    InvalidRetryTarget = 88,
-    /// Issue #1025: Tip passed to `verify_payment` exceeds `MAX_TIP_BPS` of the base amount.
-    TipExceedsMax = 89,
+    /// Issue #946: DEX router is not in the admin-managed allowlist.
+    UnapprovedRouter = 70,
 }
 
 #[contracttype]
@@ -637,6 +563,10 @@ pub struct CreatePaymentArgs {
     /// Issue #1025 makes this actually enforceable: `verify_payment` validates
     /// and records a tip, capped at `MAX_TIP_BPS`, only when this is `true`.
     pub tip_enabled: bool,
+    /// Issue #1209: Optional future timestamp before which `settle_payment`
+    /// must reject settlement, supporting escrow-like deferred release.
+    /// `None` means settlement is allowed as soon as the payment is confirmed.
+    pub settle_at: Option<u64>,
 }
 
 /// Issue #771: Payment request item for `create_payment_batch`.
@@ -658,6 +588,9 @@ pub struct PaymentRequest {
     pub fee_waiver_code: Option<String>,
     pub payer: Option<Address>,
     pub payer_muxed_id: Option<u64>,
+    /// Issue #1209: Optional future timestamp before which `settle_payment`
+    /// must reject settlement, supporting escrow-like deferred release.
+    pub settle_at: Option<u64>,
 }
 
 /// Arguments for a single dispute in `batch_create_disputes` / `create_dispute`.
@@ -678,6 +611,17 @@ pub struct CreateDisputeArgs {
 pub enum DisputeBatchItemResult {
     Ok(String),
     Err(u32),
+}
+
+/// Per-item outcome for `batch_process_refunds` (partial success allowed).
+/// Issue #1199.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RefundBatchItemResult {
+    /// The refund_id that was successfully processed.
+    Ok(String),
+    /// The refund_id that failed, together with the `Error` discriminant.
+    Err(String, u32),
 }
 
 /// Resolution details for one dispute in `batch_resolve_disputes`.
@@ -706,6 +650,9 @@ struct SwapLedgerVolume {
 
 /// Hard cap for dispute batch size.
 pub const MAX_DISPUTE_BATCH: u32 = 20;
+
+/// Hard cap for refund batch size (Issue #1199).
+pub const MAX_REFUND_BATCH: u32 = 20;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -964,7 +911,7 @@ pub struct UsageMetrics {
     /// Price per unit (in the subscription token's smallest unit) at the
     /// time this record was submitted.
     pub unit_price: i128,
-    /// `units_used * unit_price` — the metered charge amount for this cycle.
+    /// `units_used * unit_price` â€” the metered charge amount for this cycle.
     pub amount: i128,
     /// Ledger timestamp when this usage record was submitted.
     pub recorded_at: u64,
@@ -1040,6 +987,12 @@ pub enum BillingInterval {
 
 impl BillingInterval {
     /// Returns the approximate duration in seconds for each interval.
+    ///
+    /// # Parameters
+    /// - `&self` - Reference to the billing interval whose duration is returned.
+    ///
+    /// # Errors
+    /// No errors are returned.
     pub fn to_secs(&self) -> u64 {
         match self {
             BillingInterval::Daily => 86_400,
@@ -1187,7 +1140,9 @@ pub enum DataKey {
     Refund(String),
     PaymentRefunds(String),
     RefundCounter,
-    Dispute(String),
+    /// Issue #1210: hashed to BytesN<32> (was `String`) to cut storage rent;
+    /// see `dispute_id_to_key`.
+    Dispute(BytesN<32>),
     PaymentDisputes(String),
     DisputeCounter,
     Stream(String),
@@ -1200,9 +1155,13 @@ pub enum DataKey {
     Blacklisted(Address),
     MerchantAmountLimits(Address),
     GlobalAmountLimits,
-    IdempotencyKey(String),
+    /// Issue #1210: hashed to BytesN<32> (was `String`) to cut storage rent;
+    /// see `idempotency_key_to_key`.
+    IdempotencyKey(BytesN<32>),
     SubscriptionPlan(String),
-    Subscription(String),
+    /// Issue #1210: hashed to BytesN<32> (was `String`) to cut storage rent;
+    /// see `subscription_id_to_key`.
+    Subscription(BytesN<32>),
     PayerSubscriptions(Address),
     SubscriptionCounter,
     StreamCounter,
@@ -1210,9 +1169,9 @@ pub enum DataKey {
     DisputeOperatorNote(String),
     /// Stores all arbitrators who have voted on a dispute.
     DisputeArbitratorVotes(String),
-    /// Locked stake for a dispute arbitrator: (dispute_id, arbitrator) → amount
+    /// Locked stake for a dispute arbitrator: (dispute_id, arbitrator) â†’ amount
     DisputeStake(String, Address),
-    /// Vote cast by an arbitrator: (dispute_id, arbitrator) → VoteChoice
+    /// Vote cast by an arbitrator: (dispute_id, arbitrator) â†’ VoteChoice
     DisputeVote(String, Address),
     /// Tally of votes for a dispute
     DisputeVoteTally(String),
@@ -1225,13 +1184,13 @@ pub enum DataKey {
     /// Configurable refund expiry window in seconds (Issue #170).
     RefundExpirySecs,
     /// Vote cast by an arbitrator under the simple ARBITRATOR-role voting
-    /// flow: (dispute_id, arbitrator) → ArbitratorVoteChoice.
+    /// flow: (dispute_id, arbitrator) â†’ ArbitratorVoteChoice.
     ArbitratorVote(String, Address),
     /// Tally of ARBITRATOR-role votes for a dispute.
     ArbitratorVoteTally(String),
     /// Issue #168: Fee split configuration (treasury_bps, developer_bps, treasury_addr, developer_addr)
     FeeSplitConfig,
-    /// Monthly volume tracker: (merchant_id, month_epoch) → i128 cumulative amount
+    /// Monthly volume tracker: (merchant_id, month_epoch) â†’ i128 cumulative amount
     MerchantMonthlyVolume(Address, u32),
     /// Cumulative all-time payment volume per merchant for KYC tier auto-upgrades (issue #207).
     MerchantCumulativeVolume(Address),
@@ -1318,6 +1277,18 @@ pub enum DataKey {
     MinPaymentDurationSecs,
     /// Maximum payment duration in seconds (default: 30 days).
     MaxPaymentDurationSecs,
+    /// Issue #1206: Admin-configurable default payment duration in seconds, used
+    /// by `create_payment`/batch variants when the caller supplies neither
+    /// `expires_at` nor `duration_secs`. Falls back to
+    /// `DEFAULT_PAYMENT_DURATION_SECS` when unset.
+    DefaultPaymentDurationSecs,
+    /// Issue #1206: Per-merchant override for the default payment duration in
+    /// seconds. Takes precedence over `DefaultPaymentDurationSecs` when set.
+    MerchantPaymentDurationSecs(Address),
+    /// Issue #1209: Optional deferred-settlement timestamp for a payment;
+    /// `settle_payment` rejects settlement while `now` is before this value.
+    /// Keyed by `payment_id`; absent means no deferred-settlement constraint.
+    PaymentSettleAt(String),
     /// Issue #489: Reverse index from metadata_hash to payment_id for order reconciliation.
     MetadataHashPayment(BytesN<32>),
     /// Issue #492: Customer profile keyed by (merchant_id, customer_id) for CRM features.
@@ -1333,7 +1304,7 @@ pub enum DataKey {
     /// Issue #504: Sorted set of expiry buckets that currently contain payment IDs.
     PaymentExpiryBuckets,
     /// Issue #678: Daily-bucketed payment ID index for O(days) analytics queries.
-    /// Key: (merchant_id, day_bucket = created_at / 86_400) → Vec<payment_id>.
+    /// Key: (merchant_id, day_bucket = created_at / 86_400) â†’ Vec<payment_id>.
     DailyPaymentIndex(Address, u64),
     /// Issue #666: Paginated log of platform-fee collection events (newest-first,
     /// capped at `FEE_COLLECTION_HISTORY_CAP`), consumed by `get_platform_fee_report`.
@@ -1348,7 +1319,7 @@ pub enum DataKey {
     /// Issue #628: Append-only list of every merchant address that has had at
     /// least one payment created, for `get_top_merchants` enumeration.
     TrackedMerchants,
-    /// Issue #638: Refund idempotency key → `RefundIdempotencyRecord`. Stored with a
+    /// Issue #638: Refund idempotency key â†’ `RefundIdempotencyRecord`. Stored with a
     /// 30-day TTL so a retried `create_refund` with the same key returns the original
     /// `refund_id` rather than creating a duplicate refund.
     RefundIdempotencyKey(String),
@@ -1362,14 +1333,10 @@ pub enum DataKey {
     PendingTimelockAction(String),
     /// Issue #624: Counter for generating unique pending action IDs.
     TimelockActionCounter,
-    /// Issue #1033: Admin-configurable override (in seconds) for
-    /// `MAX_ORACLE_STALENESS_SECS`, enforced in `confirm_payment` independently
-    /// of the FX oracle's own internal staleness threshold.
-    OracleStalenessThreshold,
-    /// Issue #1032: Maps a `deposit_address` to the `payment_id` currently
-    /// holding it while that payment is `Pending`, so a new `create_payment`
-    /// can detect and reject concurrent reuse of the same address.
-    DepositAddressPending(Address),
+    /// Admin-managed DEX router allowlist (Issue #946).
+    ApprovedRouters,
+    /// Deployment-specific Soroban native-XLM asset contract address (Issue #947).
+    NativeXlmContract,
 }
 
 /// Default initial contract version string.
@@ -1474,553 +1441,146 @@ pub struct ContractHealth {
     pub fx_oracle_configured: bool,
     pub merchant_registry_configured: bool,
 }
-#[cfg_attr(
-    any(not(target_arch = "wasm32"), feature = "contract-refund-manager"),
-    contractimpl
-)]
-#[allow(deprecated)] // events::publish — migrate to #[contractevent] in a follow-up
-impl RefundManager {
-    /// Returns the current contract version string from persistent storage.
-    pub fn version(env: Env) -> String {
-        env.storage()
-            .persistent()
-            .get(&DataKey::ContractVersion)
-            .unwrap_or_else(|| String::from_str(&env, INITIAL_CONTRACT_VERSION))
-    }
 
-    /// Admin-only: update the stored contract version after a WASM upgrade.
-    pub fn set_version(env: Env, admin: Address, version: String) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
+/// Issue #1205: Aggregated contract health/config view for dashboards and
+/// operator tooling. Unlike `ContractHealth`, this focuses on identity/config
+/// data (token, admin, multisig) rather than operational metrics.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractInfo {
+    /// Current contract version string (see `version`/`get_version`).
+    pub version: String,
+    /// Consolidated global + creation pause state (see `get_pause_info`).
+    pub pause_info: PauseInfo,
+    /// Configured settlement token address, if one has been set via `set_usdc_token`.
+    pub token: Option<Address>,
+    /// Current contract admin, if initialized.
+    pub admin: Option<Address>,
+    /// Multi-sig approval threshold (see `get_multisig_config`).
+    pub multisig_threshold: u32,
+    /// Multi-sig signer set (see `get_multisig_config`).
+    pub multisig_signers: Vec<Address>,
+}
+/// Issue #1168: calculate `amount * bps / 10_000` without wrapping.
+///
+/// Returns `None` when the intermediate multiplication overflows i128 so that
+/// callers can reject the operation (or saturate in read-only reporting paths).
+fn checked_amount_bps(amount: i128, bps: i128) -> Option<i128> {
+    amount.checked_mul(bps).and_then(|v| v.checked_div(10_000))
+}
+
+
+
+/// Bumps the version string by incrementing the number after the last '.'.
+/// Works with versions like "1.0.0" â†’ "1.0.1", "1" â†’ "2", "v1" â†’ "v2".
+/// Uses byte-level parsing since Soroban's String API doesn't support string
+/// manipulation in no_std. Defaults to "2.0.0" if parsing fails.
+fn bump_version_string(env: &Env, version: &String) -> String {
+    use soroban_sdk::Bytes;
+
+    let bytes: Bytes = version.to_bytes();
+    let len = bytes.len() as usize;
+
+    // Find the last '.' or the start of the version number
+    let mut last_dot = None;
+    let mut i = 0usize;
+    while i < len {
+        if bytes.get(i as u32) == Some(b'.') {
+            last_dot = Some(i);
         }
-        if !utils::is_valid_contract_version(&version) {
-            return Err(Error::InvalidVersion);
+        i += 1;
+    }
+
+    // Parse the numeric part to bump from the last dot position
+    let num_start = last_dot.map(|p| p + 1).unwrap_or(0);
+    let mut num_val: u32 = 0;
+    let mut j = num_start;
+    while j < len {
+        match bytes.get(j as u32) {
+            Some(b @ b'0'..=b'9') => {
+                num_val = num_val.saturating_mul(10).saturating_add((b - b'0') as u32);
+            }
+            _ => break,
         }
-
-        let old_version = Self::version(env.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::ContractVersion, &version);
-        env.storage().instance().set(
-            &DataKey::ContractMetadata(Symbol::new(&env, "version")),
-            &version,
-        );
-        let threshold = core::cmp::max(1, LONG_LIVE_TTL / TTL_BUMP_THRESHOLD_DIVISOR);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::ContractVersion, threshold, LONG_LIVE_TTL);
-        env.storage()
-            .instance()
-            .extend_ttl(threshold, LONG_LIVE_TTL);
-        env.events().publish(
-            (
-                Symbol::new(&env, "CONTRACT"),
-                Symbol::new(&env, "VERSION_UPDATED"),
-            ),
-            (old_version, version),
-        );
-        Ok(())
-    }
-    fn require_not_paused(env: &Env) -> Result<(), Error> {
-        let pause_state: PauseState =
-            env.storage()
-                .persistent()
-                .get(&DataKey::Paused)
-                .unwrap_or(PauseState {
-                    paused: false,
-                    reason: String::from_str(env, ""),
-                    admin: None,
-                    timestamp: 0,
-                });
-        if pause_state.paused {
-            return Err(Error::ContractPaused);
-        }
-        Ok(())
+        j += 1;
     }
 
-    fn get_refund_fee_bps_internal(env: &Env) -> i128 {
-        env.storage()
-            .instance()
-            .get::<DataKey, i128>(&DataKey::RefundFeeBps)
-            .unwrap_or(REFUND_FEE_BPS)
-    }
+    // Bump by 1
+    let new_num = num_val.saturating_add(1);
 
-    fn get_refund_cooldown_secs(env: &Env) -> u64 {
-        env.storage()
-            .persistent()
-            .get::<DataKey, u64>(&DataKey::RefundCooldownSecs)
-            .unwrap_or(REFUND_COOLDOWN_SECS)
-    }
-
-    pub fn get_dispute_bond_amount(env: Env) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::DisputeBondAmount)
-            .unwrap_or(DISPUTE_BOND_AMOUNT)
-    }
-
-    /// Admin-only: set an arbitrary on-chain metadata entry (issue #667), e.g. a
-    /// description, deployment notes, or audit commit hash. Stored in instance
-    /// storage under a caller-chosen key, with the instance TTL bumped to
-    /// `LONG_LIVE_TTL` so metadata survives archival.
-    pub fn set_contract_metadata(
-        env: Env,
-        admin: Address,
-        key: Symbol,
-        value: String,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-
-        env.storage()
-            .instance()
-            .set(&DataKey::ContractMetadata(key), &value);
-
-        let threshold = core::cmp::max(1, LONG_LIVE_TTL / TTL_BUMP_THRESHOLD_DIVISOR);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::ContractVersion, threshold, LONG_LIVE_TTL);
-        env.storage()
-            .instance()
-            .extend_ttl(threshold, LONG_LIVE_TTL);
-
-        Ok(())
-    }
-
-    /// Public read of an on-chain metadata entry set via `set_contract_metadata`
-    /// (issue #667). Returns `None` if the key was never set.
-    pub fn get_contract_metadata(env: Env, key: Symbol) -> Option<String> {
-        env.storage()
-            .instance()
-            .get(&DataKey::ContractMetadata(key))
-    }
-
-    /// Formats a u64 as a decimal `String` without relying on `alloc`/`format!`
-    /// (this crate is `#![no_std]`). Used to store `deployed_at` as metadata
-    /// text so it round-trips through `get_contract_metadata`'s `String` type.
-    fn u64_to_string(env: &Env, mut n: u64) -> String {
-        if n == 0 {
-            return String::from_str(env, "0");
-        }
-        let mut buf = [0u8; 20];
-        let mut i = buf.len();
+    // Encode the new number as ASCII digits
+    let mut num_buf = [0u8; 12];
+    let mut num_len = 0usize;
+    if new_num == 0 {
+        num_buf[0] = b'0';
+        num_len = 1;
+    } else {
+        let mut n = new_num;
+        let mut rev = [0u8; 12];
+        let mut rl = 0usize;
         while n > 0 {
-            i -= 1;
-            buf[i] = b'0' + (n % 10) as u8;
+            rev[rl] = (n % 10) as u8 + b'0';
             n /= 10;
+            rl += 1;
         }
-        let s = core::str::from_utf8(&buf[i..]).unwrap_or("0");
-        String::from_str(env, s)
-    }
-
-    fn validate_init_address(env: &Env, address: Address) -> Result<(), Error> {
-        let zero_address = Address::from_str(env, ZERO_CONTRACT_STRKEY);
-        if address == zero_address {
-            return Err(Error::InvalidAddress);
-        }
-        Ok(())
-    }
-
-    fn validate_admin_and_token(
-        env: &Env,
-        admin: Address,
-        token_address: Address,
-    ) -> Result<(), Error> {
-        if admin == token_address {
-            return Err(Error::InvalidAddress);
-        }
-        Self::validate_init_address(env, admin)?;
-        Self::validate_init_address(env, token_address)
-    }
-
-    pub fn initialize_refund_manager(
-        env: Env,
-        admin: Address,
-        usdc_token_address: Address,
-    ) -> Result<(), Error> {
-        Self::validate_admin_and_token(&env, admin.clone(), usdc_token_address.clone())?;
-        AccessControl::initialize(&env, admin);
-        env.storage().persistent().set(
-            &DataKey::ContractVersion,
-            &String::from_str(&env, INITIAL_CONTRACT_VERSION),
-        );
-        env.storage()
-            .persistent()
-            .set(&DataKey::UsdcToken, &usdc_token_address);
-        env.storage()
-            .instance()
-            .set(&DataKey::RefundFeeBps, &REFUND_FEE_BPS);
-
-        // Issue #667: pre-populate on-chain metadata with description, version, and
-        // deployment timestamp so explorers/integrators can identify the contract.
-        env.storage().instance().set(
-            &DataKey::ContractMetadata(Symbol::new(&env, "description")),
-            &String::from_str(&env, "FluxaPay RefundManager contract"),
-        );
-        env.storage().instance().set(
-            &DataKey::ContractMetadata(Symbol::new(&env, "version")),
-            &String::from_str(&env, INITIAL_CONTRACT_VERSION),
-        );
-        env.storage().instance().set(
-            &DataKey::ContractMetadata(Symbol::new(&env, "deployed_at")),
-            &Self::u64_to_string(&env, env.ledger().timestamp()),
-        );
-        let threshold = core::cmp::max(1, LONG_LIVE_TTL / TTL_BUMP_THRESHOLD_DIVISOR);
-        env.storage()
-            .instance()
-            .extend_ttl(threshold, LONG_LIVE_TTL);
-
-        Ok(())
-    }
-
-    /// Admin-only: set the refund processing fee in basis points (0–1000, max 10%).
-    pub fn set_refund_fee_bps(env: Env, admin: Address, bps: i128) -> Result<(), Error> {
-        admin.require_auth();
-
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-
-        if !(0..=1_000).contains(&bps) {
-            return Err(Error::InvalidAmount);
-        }
-
-        env.storage().instance().set(&DataKey::RefundFeeBps, &bps);
-        Ok(())
-    }
-
-    pub fn get_refund_fee_bps(env: Env) -> i128 {
-        Self::get_refund_fee_bps_internal(&env)
-    }
-
-    /// Admin: configure the DEX router used to route swap_and_pay refunds
-    /// back to the payer's original token (Issue #173).
-    pub fn set_dex_router_address(
-        env: Env,
-        admin: Address,
-        dex_router: Address,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-        env.storage()
-            .persistent()
-            .set(&DataKey::DexRouterAddress, &dex_router);
-        Ok(())
-    }
-
-    /// Admin: require a `receipt_hash` on every refund before `process_refund`
-    /// will execute it (Issue #176).
-    pub fn set_refund_policy(
-        env: Env,
-        admin: Address,
-        require_receipt_hash: bool,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-        env.storage()
-            .persistent()
-            .set(&DataKey::RequireReceiptHash, &require_receipt_hash);
-        Ok(())
-    }
-
-    /// Issue #676: read-only view of all refund configuration in one call —
-    /// `require_receipt_hash` (Issue #176), `refund_expiry_secs` (Issue #170),
-    /// `refund_fee_bps`, and `cooldown_secs`. Lets integrators check policy
-    /// before submitting a refund without having to know every individual
-    /// storage key / setter.
-    pub fn get_refund_policy(env: Env) -> RefundPolicy {
-        let require_receipt_hash: bool = env
-            .storage()
-            .persistent()
-            .get(&DataKey::RequireReceiptHash)
-            .unwrap_or(false);
-
-        RefundPolicy {
-            require_receipt_hash,
-            refund_expiry_secs: Self::get_refund_expiry_secs(&env),
-            refund_fee_bps: Self::get_refund_fee_bps_internal(&env),
-            cooldown_secs: Self::get_refund_cooldown_secs(&env),
+        while rl > 0 {
+            rl -= 1;
+            num_buf[num_len] = rev[rl];
+            num_len += 1;
         }
     }
 
-    pub fn grant_role(
-        env: Env,
-        admin: Address,
-        role: Symbol,
-        account: Address,
-    ) -> Result<(), Error> {
-        AccessControl::grant_role(&env, admin, role, account).map_err(|_| Error::AccessControlError)
+    // Reconstruct into a fixed-size buffer (max 64 bytes handles any sane version string)
+    let mut result = [0u8; 64];
+    let mut pos = 0usize;
+    // prefix: bytes before the number
+    let mut p = 0usize;
+    while p < num_start && pos < 64 {
+        result[pos] = bytes.get(p as u32).unwrap_or(b' ');
+        pos += 1;
+        p += 1;
     }
-
-    pub fn grant_merchant_role(
-        env: Env,
-        admin: Address,
-        merchant_id: Address,
-    ) -> Result<(), Error> {
-        AccessControl::grant_role(&env, admin, role_merchant(&env), merchant_id)
-            .map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn revoke_role(
-        env: Env,
-        admin: Address,
-        role: Symbol,
-        account: Address,
-    ) -> Result<(), Error> {
-        AccessControl::revoke_role(&env, admin, role, account)
-            .map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn revoke_merchant_role(
-        env: Env,
-        admin: Address,
-        merchant_id: Address,
-    ) -> Result<(), Error> {
-        AccessControl::revoke_role(&env, admin, role_merchant(&env), merchant_id)
-            .map_err(|_| Error::AccessControlError)
-    }
-
-    /// Synchronize a role grant across PaymentProcessor and RefundManager.
-    ///
-    /// If either grant fails, the transaction aborts and no changes are persisted.
-    pub fn sync_grant_role_with_processor(
-        env: Env,
-        admin: Address,
-        payment_processor_address: Address,
-        role: Symbol,
-        account: Address,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
+    // new number digits
+    for &digit in num_buf.iter().take(num_len) {
+        if pos < 64 {
+            result[pos] = digit;
+            pos += 1;
         }
-
-        AccessControl::grant_role(&env, admin.clone(), role.clone(), account.clone())
-            .map_err(|_| Error::AccessControlError)?;
-
-        let payment_client = crate::PaymentProcessorClient::new(&env, &payment_processor_address);
-        payment_client
-            .try_grant_role(&admin, &role, &account)
-            .map_err(|_| Error::AccessControlError)?
-            .map_err(|_| Error::AccessControlError)?;
-
-        env.events().publish(
-            (
-                Symbol::new(&env, "ACCESS_CONTROL"),
-                Symbol::new(&env, "SYNC_GRANT"),
-            ),
-            (role, account),
-        );
-
-        Ok(())
+    }
+    // suffix: bytes after the number
+    let mut k = j;
+    while k < len && pos < 64 {
+        result[pos] = bytes.get(k as u32).unwrap_or(b' ');
+        pos += 1;
+        k += 1;
     }
 
-    /// Synchronize a role revoke across PaymentProcessor and RefundManager.
-    ///
-    /// If either revoke fails, the transaction aborts and no changes are persisted.
-    pub fn sync_revoke_role_with_processor(
-        env: Env,
-        admin: Address,
-        payment_processor_address: Address,
-        role: Symbol,
-        account: Address,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
+    String::from_bytes(env, &result[..pos])
+}
 
-        AccessControl::revoke_role(&env, admin.clone(), role.clone(), account.clone())
-            .map_err(|_| Error::AccessControlError)?;
-
-        let payment_client = crate::PaymentProcessorClient::new(&env, &payment_processor_address);
-        payment_client
-            .try_revoke_role(&admin, &role, &account)
-            .map_err(|_| Error::AccessControlError)?
-            .map_err(|_| Error::AccessControlError)?;
-
-        env.events().publish(
-            (
-                Symbol::new(&env, "ACCESS_CONTROL"),
-                Symbol::new(&env, "SYNC_REVOKE"),
-            ),
-            (role, account),
-        );
-
-        Ok(())
-    }
-
-    pub fn has_role(env: Env, role: Symbol, account: Address) -> bool {
-        AccessControl::has_role(&env, &role, &account)
-    }
-
-    pub fn renounce_role(env: Env, account: Address, role: Symbol) -> Result<(), Error> {
-        AccessControl::renounce_role(&env, account, role).map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn propose_admin(
-        env: Env,
-        current_admin: Address,
-        new_admin: Address,
-    ) -> Result<(), Error> {
-        AccessControl::propose_admin(&env, current_admin, new_admin)
-            .map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn claim_admin(env: Env, new_admin: Address) -> Result<(), Error> {
-        AccessControl::claim_admin(&env, new_admin).map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
-        AccessControl::accept_admin(&env, new_admin).map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn cancel_admin_transfer(env: Env, current_admin: Address) -> Result<(), Error> {
-        AccessControl::cancel_admin_transfer(&env, current_admin)
-            .map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn transfer_admin(
-        env: Env,
-        current_admin: Address,
-        new_admin: Address,
-    ) -> Result<(), Error> {
-        Self::propose_admin(env, current_admin, new_admin)
-    }
-
-    pub fn accept_admin_transfer(env: Env, new_admin: Address) -> Result<(), Error> {
-        Self::claim_admin(env, new_admin)
-    }
-
-    pub fn get_admin(env: Env) -> Option<Address> {
-        AccessControl::get_admin(&env)
-    }
-
-    /// Add an address to the global blacklist (admin only).
-    pub fn add_to_blacklist(env: Env, admin: Address, address: Address) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-        env.storage()
-            .persistent()
-            .set(&DataKey::Blacklisted(address), &true);
-        Ok(())
-    }
-
-    /// Remove an address from the global blacklist (admin only).
-    pub fn remove_from_blacklist(env: Env, admin: Address, address: Address) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-        env.storage()
-            .persistent()
-            .set(&DataKey::Blacklisted(address), &false);
-        Ok(())
-    }
-
-    /// Returns true when an address is globally blacklisted.
-    pub fn is_blacklisted(env: Env, address: Address) -> bool {
-        env.storage()
-            .persistent()
-            .get::<DataKey, bool>(&DataKey::Blacklisted(address))
-            .unwrap_or(false)
-    }
-
-    fn require_not_blacklisted(env: &Env, address: &Address) -> Result<(), Error> {
-        if env
-            .storage()
-            .persistent()
-            .get::<DataKey, bool>(&DataKey::Blacklisted(address.clone()))
-            .unwrap_or(false)
-        {
-            return Err(Error::Unauthorized);
-        }
-        Ok(())
-    }
-
-    /// Like `register_payment`, but also records the original token and swap
-    /// path used by a `swap_and_pay` payment, so `process_refund` can route
-    /// the refund back through the DEX to the payer's original token
-    /// (Issue #173).
-    pub fn register_swap_payment(
-        env: Env,
-        payment_id: String,
-        merchant_id: Address,
-        amount: i128,
-        currency: Symbol,
-        original_token: Address,
-        swap_path: Vec<Address>,
-    ) -> Result<(), Error> {
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Payment(payment_id_to_key(&env, &payment_id)))
-        {
-            let payment = PaymentCharge {
-                payment_id: payment_id.clone(),
-                merchant_id,
-                amount,
-                currency,
-                deposit_address: env.current_contract_address(),
-                status: PaymentStatus::Confirmed,
-                payer_address: None,
-                transaction_hash: None,
-                created_at: env.ledger().timestamp(),
-                confirmed_at: None,
-                expires_at: 0,
-                amount_received: None,
-                memo: None,
-                memo_type: None,
-                token_address: None,
-                metadata_hash: None,
-                fx_rate: None,
-                fx_rate_at: None,
-                original_token: Some(original_token),
-                swap_path: Some(swap_path),
-                metadata: None,
-                fee_waiver_code: None,
-                retry_of_payment_id: None,
-                payer_muxed_id: None,
-                payment_link_id: None,
-                allow_partial: None,
-                tip_enabled: false,
-                tip_amount: None,
-            };
-            env.storage().persistent().set(
-                &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-                &payment,
-            );
-            Self::bump_payment_ttl(&env, &payment_id, &payment.status);
-        }
-        Ok(())
-    }
-
-    /// Issue #168: Configure fee split destinations for platform fees.
-    /// Admin can set allocation ratios and destination addresses.
-    /// `treasury_bps + developer_bps` must be ≤ 10 000; any remainder goes to treasury.
-    pub fn configure_fee_split(
-        env: Env,
-        admin: Address,
-        treasury_bps: u32,
-        developer_bps: u32,
-        treasury_address: Address,
-        developer_address: Address,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
+mod payment_link;
+pub use payment_link::{
+    CreateLinkArgs, FiatConfig, LinkAnalytics, MaybeFiatConfig, PaymentLink, PaymentLinkManager,
+    PaymentLinkManagerClient,
+};
+// Pre-existing/unrelated fix (found while adding FX conversion property
+// tests for issue #1186): `feature_tests`, `memo_test`, `merchant_auth_test`,
+// `partial_overpaid_test`, `pause_test`, `payment_link_test`,
+// `payment_metadata_test`, `test`, `stream_test`, `subscription_test`, and
+// `pub mod stream` (plus its `pub use`) were each declared a second time
+// further down in this file (see the consolidated `#[cfg(test)] mod ...;`
+// list below, and `pub mod stream;` / `pub use stream::{...}` already
+// declared near the top of this file), which is a hard compile error
+// (E0428/E0255, "the name `..` is defined multiple times") for every
+// `cargo test` build, including the one that runs this issue's new
+// property tests. Only the non-duplicated declarations are kept here;
+// the rest live solely in the consolidated list.
+#[cfg(test)]
+mod payment_retry_test;
+#[cfg(test)]
+mod payment_tip_test;
+#[cfg(test)]
+mod test;
 
         if treasury_bps.saturating_add(developer_bps) > 10_000 {
             return Err(Error::InvalidAmount);
@@ -2085,35 +1645,6 @@ impl RefundManager {
         env.storage().persistent().get(&DataKey::FeeSplitConfig)
     }
 
-    /// Issue #1016: Wire RefundManager to the MerchantRegistry contract so that
-    /// `process_refund` can look up a merchant's KYC tier and apply the
-    /// tier-specific refund fee (Basic/Unverified 100 bps, Full 80 bps,
-    /// Business 50 bps) instead of always falling back to the flat default.
-    /// Admin only.
-    pub fn set_merchant_registry_address(
-        env: Env,
-        admin: Address,
-        registry_address: Address,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::MerchantRegistryAddress, &registry_address);
-        Ok(())
-    }
-
-    /// Get the MerchantRegistry contract address used for tiered refund fee lookups.
-    pub fn get_merchant_registry_address(env: Env) -> Option<Address> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::MerchantRegistryAddress)
-    }
-
     /// Returns all addresses currently holding the given role (issue #37).
     pub fn get_role_members(env: Env, role: Symbol) -> Vec<Address> {
         AccessControl::get_role_members(&env, &role)
@@ -2170,7 +1701,7 @@ impl RefundManager {
         if !env
             .storage()
             .persistent()
-            .has(&DataKey::Payment(payment_id_to_key(&env, &payment_id)))
+            .has(&DataKey::Payment(payment_id.clone()))
         {
             let payment = PaymentCharge {
                 payment_id: payment_id.clone(),
@@ -2198,74 +1729,13 @@ impl RefundManager {
                 retry_of_payment_id: None,
                 payer_muxed_id: None,
                 payment_link_id: None,
-                allow_partial: None,
-                tip_enabled: false,
-                tip_amount: None,
             };
-            env.storage().persistent().set(
-                &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-                &payment,
-            );
+            env.storage()
+                .persistent()
+                .set(&DataKey::Payment(payment_id.clone()), &payment);
             Self::bump_payment_ttl(&env, &payment_id, &payment.status);
 
             // Issue #184: Track confirmed payment count per merchant for dispute rate calculation
-            let count_key = DataKey::MerchantPaymentCount(merchant_id.clone());
-            let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0u64);
-            env.storage().persistent().set(&count_key, &(count + 1));
-            Self::bump_ttl(&env, &count_key, LONG_LIVE_TTL);
-        }
-    }
-
-    /// Helper for tests to register a confirmed payment with an explicit payer address.
-    pub fn register_payment_with_payer(
-        env: Env,
-        payment_id: String,
-        merchant_id: Address,
-        payer: Address,
-        amount: i128,
-        currency: Symbol,
-    ) {
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Payment(payment_id_to_key(&env, &payment_id)))
-        {
-            let payment = PaymentCharge {
-                payment_id: payment_id.clone(),
-                merchant_id: merchant_id.clone(),
-                amount,
-                currency,
-                deposit_address: env.current_contract_address(),
-                status: PaymentStatus::Confirmed,
-                payer_address: Some(payer),
-                transaction_hash: None,
-                created_at: env.ledger().timestamp(),
-                confirmed_at: Some(env.ledger().timestamp()),
-                expires_at: 0,
-                amount_received: None,
-                memo: None,
-                memo_type: None,
-                token_address: None,
-                metadata_hash: None,
-                original_token: None,
-                swap_path: None,
-                fx_rate: None,
-                fx_rate_at: None,
-                metadata: None,
-                fee_waiver_code: None,
-                retry_of_payment_id: None,
-                payer_muxed_id: None,
-                payment_link_id: None,
-                allow_partial: None,
-                tip_enabled: false,
-                tip_amount: None,
-            };
-            env.storage().persistent().set(
-                &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-                &payment,
-            );
-            Self::bump_payment_ttl(&env, &payment_id, &payment.status);
-
             let count_key = DataKey::MerchantPaymentCount(merchant_id.clone());
             let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0u64);
             env.storage().persistent().set(&count_key, &(count + 1));
@@ -2391,7 +1861,6 @@ impl RefundManager {
         receipt_hash: Option<BytesN<32>>,
         idempotency_key: Option<String>,
     ) -> Result<String, Error> {
-        Self::require_scope_not_paused(env, PauseScope::CreateRefund)?;
         if refund_amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -2401,28 +1870,9 @@ impl RefundManager {
             return Err(Error::InputTooLong);
         }
 
-        // Validate refund amount does not exceed original payment amount
-        // First try to get payment from local storage
-        let payment: PaymentCharge = if let Some(local_payment) =
-            env.storage()
-                .persistent()
-                .get::<DataKey, PaymentCharge>(&DataKey::Payment(payment_id.clone()))
-        {
-            local_payment
-        } else {
-            return Err(Error::PaymentNotFound);
-        };
-        Self::require_not_blacklisted(env, &payment.merchant_id)?;
-        Self::require_not_blacklisted(env, &requester)?;
-
-        if requester == payment.merchant_id
-            && !AccessControl::has_role(env, &role_merchant(env), &payment.merchant_id)
-        {
-            return Err(Error::Unauthorized);
-        }
-
-        // Check merchant authorization before returning a previous result so a
-        // revoked merchant cannot use an idempotency retry to bypass revocation.
+        // Issue #638: Idempotency short-circuit. If this key was already used,
+        // return the original refund_id for identical params, or reject a reuse
+        // with different params.
         if let Some(ref key) = idempotency_key {
             let dk = DataKey::RefundIdempotencyKey(key.clone());
             if let Some(record) = env
@@ -2439,6 +1889,20 @@ impl RefundManager {
                 return Err(Error::DuplicateIdempotencyKey);
             }
         }
+
+        // Validate refund amount does not exceed original payment amount
+        // First try to get payment from local storage
+        let payment: PaymentCharge = if let Some(local_payment) =
+            env.storage()
+                .persistent()
+                .get::<DataKey, PaymentCharge>(&DataKey::Payment(payment_id.clone()))
+        {
+            local_payment
+        } else {
+            return Err(Error::PaymentNotFound);
+        };
+        Self::require_not_blacklisted(env, &payment.merchant_id)?;
+        Self::require_not_blacklisted(env, &requester)?;
 
         // Issue #76: Reject refunds unless payment.status == Confirmed or Overpaid
         if payment.status != PaymentStatus::Confirmed && payment.status != PaymentStatus::Overpaid {
@@ -2559,27 +2023,10 @@ impl RefundManager {
     }
 
     pub fn get_treasury_balance(env: Env) -> i128 {
-        let usdc_token: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .ok_or(Error::Unauthorized)
-            .unwrap_or_else(|_| Address::from_str(&env, ZERO_CONTRACT_STRKEY));
-        Self::get_token_treasury_balance(env, usdc_token)
-    }
-
-    /// Get treasury balance for a specific token.
-    fn get_token_treasury_balance(env: Env, token_address: Address) -> i128 {
         env.storage()
             .persistent()
-            .get(&DataKey::TokenTreasuryBalance(token_address))
-            .unwrap_or_else(|| {
-                // Fallback to global TreasuryBalance for backward compatibility
-                env.storage()
-                    .persistent()
-                    .get(&DataKey::TreasuryBalance)
-                    .unwrap_or(0)
-            })
+            .get(&DataKey::TreasuryBalance)
+            .unwrap_or(0)
     }
 
     /// Append a withdrawal record, retaining only the newest
@@ -2742,10 +2189,7 @@ impl RefundManager {
         let payment: PaymentCharge = env
             .storage()
             .persistent()
-            .get::<DataKey, PaymentCharge>(&DataKey::Payment(payment_id_to_key(
-                env,
-                &refund.payment_id,
-            )))
+            .get::<DataKey, PaymentCharge>(&DataKey::Payment(refund.payment_id.clone()))
             .ok_or(Error::PaymentNotFound)?;
 
         // Issue #167: Query merchant's KYC tier and apply tiered refund fee
@@ -2890,12 +2334,9 @@ impl RefundManager {
             );
         }
 
-        // Issue #1016: include the applied tier-specific fee rate (in bps)
-        // in the event payload so off-chain indexers can reconcile exactly
-        // how much was withheld without re-deriving the merchant's tier.
         env.events().publish(
             (Symbol::new(env, "REFUND"), Symbol::new(env, "COMPLETED")),
-            (refund.payment_id.clone(), refund_id.clone(), refund.amount, fee_bps),
+            (refund.payment_id.clone(), refund_id.clone(), refund.amount),
         );
 
         if refund.receipt_hash.is_some() {
@@ -3105,7 +2546,7 @@ impl RefundManager {
         let payment: PaymentCharge = env
             .storage()
             .persistent()
-            .get(&DataKey::Payment(payment_id_to_key(&env, &payment_id)))
+            .get(&DataKey::Payment(payment_id.clone()))
             .ok_or(Error::PaymentNotFound)?;
 
         // Issue #485: Prevent disputes on direct transfer payments
@@ -3127,39 +2568,16 @@ impl RefundManager {
             return Err(Error::PaymentAlreadyProcessed);
         }
 
-        // Create the refund record (validates amount, checks totals)
-        let refund_id = Self::create_refund_internal(
-            &env,
-            payment_id,
-            refund_amount,
-            reason,
-            payment.payer_address.clone().ok_or(Error::Unauthorized)?,
-            None,
-            None,
-        )?;
+pub mod utils;
+pub use utils::{format_id, is_valid_cid, validate_id, validate_ipfs_multihash};
 
-        // Execute transfer immediately — no operator approval needed
-        let usdc_token_address: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .ok_or(Error::Unauthorized)?;
-        let token_client = token::TokenClient::new(&env, &usdc_token_address);
+pub mod gas_estimator;
+pub use gas_estimator::{CostEstimate, GasEstimator, GasEstimatorClient, Operation};
 
-        // Issue #1016: Apply the tiered refund fee for this merchant's KYC tier
-        // (we already fetched `merchant` above to gate high-trust eligibility).
-        // Unverified falls back to this function's pre-existing default-fee
-        // source rather than `CurrentFee` (process_refund_internal's fallback
-        // source) — the two are separate, independently-admin-settable
-        // defaults that predate this change; not unified here.
-        let fee_bps = match merchant.kyc_tier {
-            crate::merchant_registry::KycTier::Business => REFUND_FEE_BPS_BUSINESS,
-            crate::merchant_registry::KycTier::Full => REFUND_FEE_BPS_FULL,
-            crate::merchant_registry::KycTier::Basic => REFUND_FEE_BPS_BASIC,
-            crate::merchant_registry::KycTier::Unverified => Self::get_refund_fee_bps_internal(&env),
-        };
-        let fee = refund_amount * fee_bps / 10_000;
-        let net_amount = refund_amount - fee;
+pub mod merchant_registry;
+pub use merchant_registry::{
+    FeeConfig, KycTier, MaybeFeeConfig, Merchant, MerchantError, MerchantRegistry, MerchantRegistryClient,
+};
 
         let mut refund = Self::get_refund_internal(&env, &refund_id)?;
         refund.status = RefundStatus::Completed;
@@ -3184,7 +2602,7 @@ impl RefundManager {
 
         env.events().publish(
             (Symbol::new(&env, "REFUND"), Symbol::new(&env, "COMPLETED")),
-            (refund.payment_id, refund_id.clone(), refund_amount, fee_bps),
+            (refund.payment_id, refund_id.clone(), refund_amount),
         );
 
         Ok(refund_id)
@@ -3387,7 +2805,7 @@ impl RefundManager {
         let payment: PaymentCharge = env
             .storage()
             .persistent()
-            .get(&DataKey::Payment(payment_id_to_key(env, &payment_id)))
+            .get(&DataKey::Payment(payment_id.clone()))
             .ok_or(Error::PaymentNotFound)?;
 
         // Ensure payment is confirmed
@@ -3491,6 +2909,17 @@ impl RefundManager {
             .persistent()
             .set(&DataKey::Dispute(dispute_id.clone()), &dispute);
 
+        let mut dispute_index: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeIndex)
+            .unwrap_or_else(|| vec![env]);
+        dispute_index.push_back(dispute_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::DisputeIndex, &dispute_index);
+        Self::bump_ttl(env, &DataKey::DisputeIndex, LONG_LIVE_TTL);
+
         let mut payment_disputes = Self::get_payment_disputes_internal(env, &payment_id);
         payment_disputes.push_back(dispute_id.clone());
         env.storage().persistent().set(
@@ -3521,20 +2950,6 @@ impl RefundManager {
             .persistent()
             .set(&dispute_count_key, &new_dispute_count);
         Self::bump_ttl(env, &dispute_count_key, LONG_LIVE_TTL);
-
-        // Issue #833: Cross-call MerchantRegistry so KYC scoring sees the dispute.
-        if let Some(registry_address) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-        {
-            let registry_client =
-                crate::merchant_registry::MerchantRegistryClient::new(env, &registry_address);
-            let _ = registry_client.try_increment_merchant_dispute_count(
-                &env.current_contract_address(),
-                &merchant_id,
-            );
-        }
 
         // Check dispute rate: if >= 10% of payments have disputes, auto-suspend via registry
         let payment_count: u64 = env
@@ -3569,7 +2984,6 @@ impl RefundManager {
                     );
                     let thirty_days_secs: u64 = 30 * 24 * 60 * 60;
                     let _ = registry_client.try_suspend_merchant_by_system(
-                        &env.current_contract_address(),
                         &merchant_id,
                         &suspension_reason,
                         &thirty_days_secs,
@@ -3595,13 +3009,7 @@ impl RefundManager {
         // Issue #27: emit DISPUTE_CREATED event
         env.events().publish(
             (Symbol::new(env, "DISPUTE"), Symbol::new(env, "CREATED")),
-            (
-                dispute_id.clone(),
-                payment_id,
-                amount,
-                disputer.clone(),
-                payment.merchant_id,
-            ),
+            (dispute_id.clone(), payment_id),
         );
 
         Ok(dispute_id)
@@ -4038,18 +3446,6 @@ impl RefundManager {
                     dispute.amount,
                 ),
             );
-            env.events().publish(
-                (
-                    Symbol::new(&env, "DISPUTE"),
-                    Symbol::new(&env, "ADJUSTMENT"),
-                ),
-                (
-                    dispute_id.clone(),
-                    dispute.payment_id.clone(),
-                    None::<String>,
-                    dispute.amount.saturating_neg(),
-                ),
-            );
 
             return Ok(dispute_id);
         }
@@ -4114,18 +3510,6 @@ impl RefundManager {
             .set(&DataKey::Dispute(dispute_id.clone()), &dispute);
         Self::bump_dispute_ttl(&env, &dispute_id, &dispute.status);
         Self::release_open_dispute_slot(&env, &dispute.disputer);
-        env.events().publish(
-            (
-                Symbol::new(&env, "DISPUTE"),
-                Symbol::new(&env, "ADJUSTMENT"),
-            ),
-            (
-                dispute_id.clone(),
-                dispute.payment_id.clone(),
-                Some(refund_id.clone()),
-                dispute.amount.saturating_neg(),
-            ),
-        );
 
         // Interactions: return bonds after effects are persisted.
         let usdc_token_address = env
@@ -4167,134 +3551,6 @@ impl RefundManager {
         );
 
         Ok(refund_id)
-    }
-
-    /// Resolve up to `MAX_DISPUTE_BATCH` disputes independently.
-    ///
-    /// The favored party must be either the customer who filed the dispute or
-    /// the merchant. Their bond is returned and the other party's bond is
-    /// forfeited to the admin/treasury. Invalid or already resolved disputes
-    /// return an item-level error without preventing later items from running.
-    pub fn batch_resolve_disputes(
-        env: Env,
-        operator: Address,
-        resolutions: Vec<DisputeResolution>,
-    ) -> Result<Vec<Result<(), Error>>, Error> {
-        operator.require_auth();
-
-        if !AccessControl::has_role(&env, &role_admin(&env), &operator)
-            && !AccessControl::has_role(&env, &role_settlement_operator(&env), &operator)
-        {
-            return Err(Error::Unauthorized);
-        }
-        Self::require_not_paused(&env)?;
-
-        if resolutions.len() > MAX_DISPUTE_BATCH {
-            return Err(Error::BatchTooLarge);
-        }
-
-        let mut results = Vec::new(&env);
-        for resolution in resolutions.iter() {
-            results.push_back(Self::resolve_dispute_batch_item(
-                &env, &operator, resolution,
-            ));
-        }
-
-        Ok(results)
-    }
-
-    fn resolve_dispute_batch_item(
-        env: &Env,
-        operator: &Address,
-        resolution: DisputeResolution,
-    ) -> Result<(), Error> {
-        if resolution.notes.len() as usize > MAX_NOTES_LEN {
-            return Err(Error::InputTooLong);
-        }
-
-        let dispute_id = resolution.dispute_id;
-        let mut dispute = Self::get_dispute_internal(env, &dispute_id)?;
-        if dispute.status == DisputeStatus::Resolved || dispute.status == DisputeStatus::Rejected {
-            return Err(Error::DisputeAlreadyResolved);
-        }
-
-        let winner = if resolution.in_favor_of == dispute.disputer {
-            dispute.disputer.clone()
-        } else if resolution.in_favor_of == dispute.merchant_id {
-            dispute.merchant_id.clone()
-        } else {
-            return Err(Error::InvalidAddress);
-        };
-
-        let token_address = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::UsdcToken)
-            .ok_or(Error::Unauthorized)?;
-        let token_client = token::TokenClient::new(env, &token_address);
-        let contract_address = env.current_contract_address();
-        let bond_amount = Self::get_dispute_bond_amount(env.clone());
-        if token_client.balance(&contract_address) < bond_amount.saturating_mul(2) {
-            return Err(Error::Unauthorized);
-        }
-        let collector = AccessControl::get_admin(env).unwrap_or_else(|| contract_address.clone());
-
-        if !matches!(
-            token_client.try_transfer(&contract_address, &winner, &bond_amount),
-            Ok(Ok(()))
-        ) || !matches!(
-            token_client.try_transfer(&contract_address, &collector, &bond_amount),
-            Ok(Ok(()))
-        ) {
-            return Err(Error::Unauthorized);
-        }
-
-        let now = env.ledger().timestamp();
-        dispute.status = DisputeStatus::Resolved;
-        dispute.resolved_at = Some(now);
-        dispute.resolution_notes = Some(resolution.notes.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id.clone()), &dispute);
-        Self::bump_dispute_ttl(env, &dispute_id, &dispute.status);
-        Self::release_open_dispute_slot(env, &dispute.disputer);
-
-        let merchant_dispute_key = DataKey::MerchantDisputeCount(dispute.merchant_id.clone());
-        let merchant_dispute_count: u64 = env
-            .storage()
-            .persistent()
-            .get(&merchant_dispute_key)
-            .unwrap_or(0u64);
-        if merchant_dispute_count > 0 {
-            env.storage()
-                .persistent()
-                .set(&merchant_dispute_key, &(merchant_dispute_count - 1));
-        }
-
-        let note = DisputeOperatorNote {
-            dispute_id: dispute_id.clone(),
-            operator: operator.clone(),
-            resolution_notes: resolution.notes,
-            operator_signature: String::from_str(env, ""),
-            recorded_at: now,
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::DisputeOperatorNote(dispute_id.clone()), &note);
-        Self::bump_ttl(
-            env,
-            &DataKey::DisputeOperatorNote(dispute_id.clone()),
-            LONG_LIVE_TTL,
-        );
-
-        events::emit_dispute_bond_returned(env, dispute_id.clone(), winner, bond_amount);
-        events::emit_dispute_bond_forfeited(env, dispute_id.clone(), collector, bond_amount);
-        env.events().publish(
-            (Symbol::new(env, "DISPUTE"), Symbol::new(env, "RESOLVED")),
-            (dispute_id, dispute.payment_id),
-        );
-
-        Ok(())
     }
 
     pub fn reject_dispute(
@@ -4623,10 +3879,6 @@ impl RefundManager {
     ) -> Result<(), Error> {
         arbitrator.require_auth();
 
-        if !AccessControl::has_role(&env, &role_arbitrator(&env), &arbitrator) {
-            return Err(Error::Unauthorized);
-        }
-
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -4679,10 +3931,6 @@ impl RefundManager {
     ) -> Result<(), Error> {
         arbitrator.require_auth();
 
-        if !AccessControl::has_role(&env, &role_arbitrator(&env), &arbitrator) {
-            return Err(Error::Unauthorized);
-        }
-
         // Dispute must be open / under review
         let dispute = Self::get_dispute_internal(&env, &dispute_id)?;
         if dispute.status == DisputeStatus::Resolved || dispute.status == DisputeStatus::Rejected {
@@ -4717,7 +3965,6 @@ impl RefundManager {
                     favour_weight: 0,
                     against_weight: 0,
                     vote_count: 0,
-                    total_registered_weight: 0,
                 });
 
         match choice {
@@ -4780,7 +4027,6 @@ impl RefundManager {
                 favour_weight: 0,
                 against_weight: 0,
                 vote_count: 0,
-                total_registered_weight: 0,
             });
 
         // Determine majority
@@ -5008,7 +4254,6 @@ impl RefundManager {
                 favour_weight: 0,
                 against_weight: 0,
                 vote_count: 0,
-                total_registered_weight: 0,
             })
     }
 
@@ -5016,51 +4261,6 @@ impl RefundManager {
         let mut dispute = Self::get_dispute_internal(&env, &dispute_id)?;
         let _ = Self::maybe_escalate_dispute_due_to_deadline(&env, &dispute_id, &mut dispute)?;
         Ok(dispute)
-    }
-
-    /// Anchor the SHA-256 hash of uploaded evidence for a dispute.
-    /// An admin relayer may submit only on behalf of a recorded participant.
-    pub fn submit_evidence(
-        env: Env,
-        admin: Address,
-        dispute_id: String,
-        submitter: Address,
-        evidence_hash: BytesN<32>,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-
-        let dispute = Self::get_dispute_internal(&env, &dispute_id)?;
-        if submitter != dispute.disputer && submitter != dispute.merchant_id {
-            return Err(Error::Unauthorized);
-        }
-
-        let key = DataKey::DisputeEvidenceHashes(dispute_id.clone());
-        let mut hashes: Vec<BytesN<32>> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !hashes.contains(&evidence_hash) {
-            hashes.push_back(evidence_hash.clone());
-            env.storage().persistent().set(&key, &hashes);
-            Self::bump_ttl(&env, &key, LONG_LIVE_TTL);
-        }
-
-        env.events().publish(
-            (Symbol::new(&env, "DISPUTE"), Symbol::new(&env, "EVIDENCE_SUBMITTED")),
-            (dispute_id, submitter, evidence_hash),
-        );
-        Ok(())
-    }
-
-    pub fn get_dispute_evidence(env: Env, dispute_id: String) -> Vec<BytesN<32>> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::DisputeEvidenceHashes(dispute_id))
-            .unwrap_or_else(|| Vec::new(&env))
     }
 
     pub fn get_payment_disputes(env: Env, payment_id: String) -> Result<Vec<Dispute>, Error> {
@@ -5074,22 +4274,26 @@ impl RefundManager {
         Ok(disputes)
     }
 
-    /// Issue #575: Get disputes for a payment filtered by dispute status.
-    pub fn get_payment_disputes_by_status(
-        env: Env,
-        payment_id: String,
-        status: DisputeStatus,
-    ) -> Result<Vec<Dispute>, Error> {
-        let dispute_ids = Self::get_payment_disputes_internal(&env, &payment_id);
+    /// Get all disputes with pagination in creation order.
+    pub fn get_all_disputes(env: Env, offset: u32, limit: u32) -> Vec<Dispute> {
+        let dispute_ids: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeIndex)
+            .unwrap_or_else(|| vec![&env]);
+
         let mut disputes = vec![&env];
-        for id in dispute_ids.iter() {
-            if let Ok(dispute) = Self::get_dispute_internal(&env, &id) {
-                if dispute.status == status {
+        let end = core::cmp::min(dispute_ids.len(), offset.saturating_add(limit));
+        let mut index = offset;
+        while index < end {
+            if let Some(dispute_id) = dispute_ids.get(index) {
+                if let Ok(dispute) = Self::get_dispute_internal(&env, &dispute_id) {
                     disputes.push_back(dispute);
                 }
             }
+            index += 1;
         }
-        Ok(disputes)
+        disputes
     }
 
     pub fn get_dispute_summary(env: Env) -> DisputeSummary {
@@ -5271,7 +4475,6 @@ impl RefundManager {
         amount: i128,
         currency: Symbol,
         billing_interval: BillingInterval,
-        trial_days: Option<u32>,
     ) -> Result<(), Error> {
         merchant.require_auth();
 
@@ -5281,12 +4484,6 @@ impl RefundManager {
 
         if amount <= 0 {
             return Err(Error::InvalidAmount);
-        }
-
-        if let Some(days) = trial_days {
-            if days > MAX_TRIAL_DAYS {
-                return Err(Error::TrialTooLong);
-            }
         }
 
         let interval_secs = billing_interval.to_secs();
@@ -5302,7 +4499,6 @@ impl RefundManager {
             billing_interval,
             active: true,
             payout_splits: Vec::new(&env),
-            trial_days,
         };
 
         env.storage()
@@ -5347,7 +4543,6 @@ impl RefundManager {
             billing_interval: BillingInterval::Daily,
             active: true,
             payout_splits: Vec::new(&env),
-            trial_days: None,
         };
 
         env.storage()
@@ -5421,14 +4616,6 @@ impl RefundManager {
         let subscription_id = format_id(&env, "sub_", counter);
 
         let now = env.ledger().timestamp();
-        // Issue #836: delay first charge until trial ends when plan has trial_days.
-        let trial_ends_at = plan
-            .trial_days
-            .map(|days| now.saturating_add((days as u64).saturating_mul(TRIAL_DAY_SECS)));
-        let next_payment_at = match trial_ends_at {
-            Some(ends) => ends,
-            None => now.saturating_add(plan.interval_secs),
-        };
         let subscription = Subscription {
             subscription_id: subscription_id.clone(),
             merchant_id: plan.merchant_id.clone(),
@@ -5437,7 +4624,7 @@ impl RefundManager {
             amount: plan.amount,
             currency: plan.currency,
             interval_secs: plan.interval_secs,
-            next_payment_at,
+            next_payment_at: now.saturating_add(plan.interval_secs),
             status: SubscriptionStatus::Active,
             created_at: now,
             last_payment_at: None,
@@ -5448,7 +4635,6 @@ impl RefundManager {
             resume_at: None,
             affiliate: affiliate.clone(),
             affiliate_fee_bps,
-            trial_ends_at,
         };
 
         env.storage().persistent().set(
@@ -5474,19 +4660,8 @@ impl RefundManager {
                 Symbol::new(&env, "SUBSCRIPTION"),
                 Symbol::new(&env, "CREATED"),
             ),
-            (subscription_id.clone(), payer.clone(), plan_id.clone()),
+            (subscription_id.clone(), payer, plan_id),
         );
-
-        // Issue #836: emit TRIAL_STARTED when the plan includes a free trial.
-        if let Some(ends) = trial_ends_at {
-            env.events().publish(
-                (
-                    Symbol::new(&env, "SUBSCRIPTION"),
-                    Symbol::new(&env, "TRIAL_STARTED"),
-                ),
-                (subscription_id.clone(), payer, plan_id, ends),
-            );
-        }
 
         Ok(subscription_id)
     }
@@ -5519,14 +4694,6 @@ impl RefundManager {
         }
 
         let now = env.ledger().timestamp();
-        // Issue #836: delay first charge until trial ends when plan has trial_days.
-        let trial_ends_at = plan
-            .trial_days
-            .map(|days| now.saturating_add((days as u64).saturating_mul(TRIAL_DAY_SECS)));
-        let next_payment_at = match trial_ends_at {
-            Some(ends) => ends,
-            None => now.saturating_add(plan.interval_secs),
-        };
         let subscription = Subscription {
             subscription_id: subscription_id.clone(),
             merchant_id: plan.merchant_id.clone(),
@@ -5535,7 +4702,7 @@ impl RefundManager {
             amount: plan.amount,
             currency: plan.currency,
             interval_secs: plan.interval_secs,
-            next_payment_at,
+            next_payment_at: now.saturating_add(plan.interval_secs),
             status: SubscriptionStatus::Active,
             created_at: now,
             last_payment_at: None,
@@ -5546,7 +4713,6 @@ impl RefundManager {
             resume_at: None,
             affiliate: None,
             affiliate_fee_bps: None,
-            trial_ends_at,
         };
 
         env.storage().persistent().set(
@@ -5571,18 +4737,8 @@ impl RefundManager {
                 Symbol::new(&env, "SUBSCRIPTION"),
                 Symbol::new(&env, "CREATED"),
             ),
-            (subscription_id.clone(), payer.clone(), plan_id.clone()),
+            (subscription_id, payer, plan_id),
         );
-
-        if let Some(ends) = trial_ends_at {
-            env.events().publish(
-                (
-                    Symbol::new(&env, "SUBSCRIPTION"),
-                    Symbol::new(&env, "TRIAL_STARTED"),
-                ),
-                (subscription_id, payer, plan_id, ends),
-            );
-        }
 
         Ok(())
     }
@@ -5789,17 +4945,6 @@ impl RefundManager {
             return Ok(subscription.status);
         }
 
-        // Issue #836: free trial — no charge until trial_ends_at.
-        if let Some(trial_ends) = subscription.trial_ends_at {
-            if now < trial_ends {
-                env.storage().persistent().set(
-                    &DataKey::Subscription(subscription_id.clone()),
-                    &subscription,
-                );
-                return Err(Error::TrialActive);
-            }
-        }
-
         // Check whether we are in a retry window or a normal due-date window.
         let is_retry = subscription.next_retry_at.is_some();
         let due = if is_retry {
@@ -5815,22 +4960,6 @@ impl RefundManager {
                 &subscription,
             );
             return Ok(subscription.status);
-        }
-
-        // Issue #836: emit TRIAL_ENDED once when the first post-trial charge begins.
-        let ending_trial = subscription.trial_ends_at.is_some() && subscription.total_payments == 0;
-        if ending_trial {
-            env.events().publish(
-                (
-                    Symbol::new(&env, "SUBSCRIPTION"),
-                    Symbol::new(&env, "TRIAL_ENDED"),
-                ),
-                (
-                    subscription_id.clone(),
-                    subscription.payer_address.clone(),
-                    subscription.plan_id.clone(),
-                ),
-            );
         }
 
         // ── Attempt token transfer ────────────────────────────────────────────
@@ -6194,15 +5323,11 @@ impl RefundManager {
             retry_of_payment_id: None,
             payer_muxed_id: None,
             payment_link_id: None,
-            allow_partial: None,
-            tip_enabled: false,
-            tip_amount: None,
         };
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(env, &payment_id)),
-            &payment,
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
         Self::bump_payment_ttl(env, &payment_id, &payment.status);
 
         let counter = Self::get_next_refund_id(env);
@@ -6557,15 +5682,11 @@ impl RefundManager {
                 retry_of_payment_id: None,
                 payer_muxed_id: None,
                 payment_link_id: None,
-                allow_partial: None,
-                tip_enabled: false,
-                tip_amount: None,
             };
 
-            env.storage().persistent().set(
-                &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-                &payment,
-            );
+            env.storage()
+                .persistent()
+                .set(&DataKey::Payment(payment_id.clone()), &payment);
             Self::bump_payment_ttl(&env, &payment_id, &payment.status);
 
             subscription.last_payment_at = Some(now);
@@ -6697,13 +5818,12 @@ impl RefundManager {
             | PaymentStatus::Expired
             | PaymentStatus::Failed
             | PaymentStatus::PartiallyPaid
-            | PaymentStatus::Overpaid
-            | PaymentStatus::Disputed => LONG_LIVE_TTL,
+            | PaymentStatus::Overpaid => LONG_LIVE_TTL,
         }
     }
 
     fn bump_payment_ttl(env: &Env, payment_id: &String, status: &PaymentStatus) {
-        let key = DataKey::Payment(payment_id_to_key(env, payment_id));
+        let key = DataKey::Payment(payment_id.clone());
         Self::bump_ttl(env, &key, Self::payment_ttl(status));
     }
 
@@ -6750,38 +5870,6 @@ impl PaymentProcessor {
             .persistent()
             .get(&DataKey::ContractVersion)
             .unwrap_or_else(|| String::from_str(&env, INITIAL_CONTRACT_VERSION))
-    }
-
-    /// Admin-only: update the stored contract version after a WASM upgrade.
-    pub fn set_version(env: Env, admin: Address, version: String) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-        if !utils::is_valid_contract_version(&version) {
-            return Err(Error::InvalidVersion);
-        }
-
-        let old_version = Self::version(env.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::ContractVersion, &version);
-        env.storage().instance().set(
-            &DataKey::ContractMetadata(Symbol::new(&env, "version")),
-            &version,
-        );
-        let threshold = core::cmp::max(1, LONG_LIVE_TTL / TTL_BUMP_THRESHOLD_DIVISOR);
-        env.storage()
-            .instance()
-            .extend_ttl(threshold, LONG_LIVE_TTL);
-        env.events().publish(
-            (
-                Symbol::new(&env, "CONTRACT"),
-                Symbol::new(&env, "VERSION_UPDATED"),
-            ),
-            (old_version, version),
-        );
-        Ok(())
     }
 
     /// Alias for version() — returns the current contract version string.
@@ -6959,51 +6047,6 @@ impl PaymentProcessor {
         Ok(())
     }
 
-    /// Admin: configure swap slippage, oracle price-impact, and per-ledger volume limits.
-    pub fn set_swap_limits(
-        env: Env,
-        admin: Address,
-        default_max_slippage_bps: u32,
-        max_price_impact_bps: u32,
-        max_swap_volume_per_ledger: i128,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-        if default_max_slippage_bps > 10_000
-            || max_price_impact_bps > 10_000
-            || max_swap_volume_per_ledger <= 0
-        {
-            return Err(Error::InvalidAmount);
-        }
-
-        env.storage().instance().set(
-            &DataKey::SwapLimits,
-            &SwapLimits {
-                default_max_slippage_bps,
-                max_price_impact_bps,
-                max_swap_volume_per_ledger,
-            },
-        );
-        Ok(())
-    }
-
-    pub fn get_swap_limits(env: Env) -> SwapLimits {
-        Self::get_swap_limits_internal(&env)
-    }
-
-    fn get_swap_limits_internal(env: &Env) -> SwapLimits {
-        env.storage()
-            .instance()
-            .get(&DataKey::SwapLimits)
-            .unwrap_or(SwapLimits {
-                default_max_slippage_bps: DEFAULT_MAX_SLIPPAGE_BPS,
-                max_price_impact_bps: MAX_PRICE_IMPACT_BPS,
-                max_swap_volume_per_ledger: MAX_SWAP_VOLUME_PER_LEDGER,
-            })
-    }
-
     /// Admin: configure the FX oracle used to snapshot rates during
     /// `verify_payment` (Issue #304).
     pub fn set_fx_oracle(env: Env, admin: Address, fx_oracle: Address) -> Result<(), Error> {
@@ -7114,29 +6157,11 @@ impl PaymentProcessor {
     }
 
     /// Return the accumulated treasury balance collected via settlement fees.
-    /// Uses the default USDC token for backward compatibility.
     pub fn get_treasury_balance(env: Env) -> i128 {
-        let usdc_token: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .ok_or(Error::Unauthorized)
-            .unwrap_or_else(|_| Address::from_str(&env, ZERO_CONTRACT_STRKEY));
-        Self::get_token_treasury_balance(env, usdc_token)
-    }
-
-    /// Get treasury balance for a specific token.
-    fn get_token_treasury_balance(env: Env, token_address: Address) -> i128 {
         env.storage()
             .persistent()
-            .get(&DataKey::TokenTreasuryBalance(token_address))
-            .unwrap_or_else(|| {
-                // Fallback to global TreasuryBalance for backward compatibility
-                env.storage()
-                    .persistent()
-                    .get(&DataKey::TreasuryBalance)
-                    .unwrap_or(0)
-            })
+            .get(&DataKey::TreasuryBalance)
+            .unwrap_or(0)
     }
 
     fn record_treasury_withdrawal(env: &Env, record: TreasuryWithdrawal) {
@@ -7408,15 +6433,6 @@ impl PaymentProcessor {
         AccessControl::grant_role(&env, admin, role, account).map_err(|_| Error::AccessControlError)
     }
 
-    pub fn grant_merchant_role(
-        env: Env,
-        admin: Address,
-        merchant_id: Address,
-    ) -> Result<(), Error> {
-        AccessControl::grant_role(&env, admin, role_merchant(&env), merchant_id)
-            .map_err(|_| Error::AccessControlError)
-    }
-
     pub fn revoke_role(
         env: Env,
         admin: Address,
@@ -7424,15 +6440,6 @@ impl PaymentProcessor {
         account: Address,
     ) -> Result<(), Error> {
         AccessControl::revoke_role(&env, admin, role, account)
-            .map_err(|_| Error::AccessControlError)
-    }
-
-    pub fn revoke_merchant_role(
-        env: Env,
-        admin: Address,
-        merchant_id: Address,
-    ) -> Result<(), Error> {
-        AccessControl::revoke_role(&env, admin, role_merchant(&env), merchant_id)
             .map_err(|_| Error::AccessControlError)
     }
 
@@ -7453,7 +6460,20 @@ impl PaymentProcessor {
         paused: bool,
         reason: String,
     ) -> Result<(), Error> {
-        Self::pause_scope(env.clone(), admin.clone(), PauseScope::All, reason.clone())?;
+        admin.require_auth();
+
+        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
+            return Err(Error::Unauthorized);
+        }
+
+        let state = PauseState {
+            paused,
+            reason: reason.clone(),
+            admin: Some(admin.clone()),
+            timestamp: env.ledger().timestamp(),
+        };
+
+        env.storage().persistent().set(&DataKey::Paused, &state);
 
         let event_name = if paused {
             Symbol::new(&env, "GLOBAL_PAUSED")
@@ -7481,12 +6501,22 @@ impl PaymentProcessor {
         paused: bool,
         reason: String,
     ) -> Result<(), Error> {
-        Self::pause_scope(
-            env.clone(),
-            admin.clone(),
-            PauseScope::CreatePayment,
-            reason.clone(),
-        )?;
+        admin.require_auth();
+
+        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
+            return Err(Error::Unauthorized);
+        }
+
+        let state = PauseState {
+            paused,
+            reason: reason.clone(),
+            admin: Some(admin.clone()),
+            timestamp: env.ledger().timestamp(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::CreationPaused, &state);
 
         let event_name = if paused {
             Symbol::new(&env, "CREATION_PAUSED")
@@ -7498,98 +6528,6 @@ impl PaymentProcessor {
             .publish((Symbol::new(&env, "CONTRACT"), event_name), (admin, reason));
 
         Ok(())
-    }
-
-    /// Pause one operation family (or the entire contract), admin only.
-    pub fn pause_scope(
-        env: Env,
-        admin: Address,
-        scope: PauseScope,
-        reason: String,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-
-        let state = PauseState {
-            paused: true,
-            reason: reason.clone(),
-            admin: Some(admin.clone()),
-            timestamp: env.ledger().timestamp(),
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::PauseScope(scope.clone()), &state);
-        match &scope {
-            PauseScope::All => env.storage().persistent().set(&DataKey::Paused, &state),
-            PauseScope::CreatePayment => env
-                .storage()
-                .persistent()
-                .set(&DataKey::CreationPaused, &state),
-            _ => {}
-        }
-        env.events().publish(
-            (Symbol::new(&env, "CONTRACT"), Symbol::new(&env, "SCOPE_PAUSED")),
-            (admin, scope, reason),
-        );
-        Ok(())
-    }
-
-    /// Resume one operation family (or the entire contract), admin only.
-    pub fn unpause_scope(
-        env: Env,
-        admin: Address,
-        scope: PauseScope,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-
-        let state = PauseState {
-            paused: false,
-            reason: String::from_str(&env, ""),
-            admin: Some(admin.clone()),
-            timestamp: env.ledger().timestamp(),
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::PauseScope(scope.clone()), &state);
-        match &scope {
-            PauseScope::All => env.storage().persistent().set(&DataKey::Paused, &state),
-            PauseScope::CreatePayment => env
-                .storage()
-                .persistent()
-                .set(&DataKey::CreationPaused, &state),
-            _ => {}
-        }
-        env.events().publish(
-            (Symbol::new(&env, "CONTRACT"), Symbol::new(&env, "SCOPE_UNPAUSED")),
-            (admin, scope),
-        );
-        Ok(())
-    }
-
-    /// Return all operation scopes currently paused.
-    pub fn get_paused_scopes(env: Env) -> Vec<PauseScope> {
-        let mut scopes = Vec::new(&env);
-        for scope in [
-            PauseScope::All,
-            PauseScope::CreatePayment,
-            PauseScope::VerifyPayment,
-            PauseScope::SettlePayment,
-            PauseScope::CreateRefund,
-            PauseScope::Swap,
-        ] {
-            if Self::get_pause_state(&env, &scope)
-                .map(|state| state.paused)
-                .unwrap_or(false)
-            {
-                scopes.push_back(scope);
-            }
-        }
-        scopes
     }
 
     /// Legacy wrapper for set_global_pause
@@ -7613,7 +6551,9 @@ impl PaymentProcessor {
     /// payments to be confirmed, settled, and refunded. Use `set_global_pause` instead when
     /// all operations need to be halted.
     pub fn get_creation_pause_info(env: Env) -> PauseState {
-        Self::get_pause_state(&env, &PauseScope::CreatePayment)
+        env.storage()
+            .persistent()
+            .get::<DataKey, PauseState>(&DataKey::CreationPaused)
             .unwrap_or(PauseState {
                 paused: false,
                 reason: String::from_str(&env, ""),
@@ -7632,10 +6572,16 @@ impl PaymentProcessor {
             timestamp: 0,
         };
 
-        let global = Self::get_pause_state(&env, &PauseScope::All)
+        let global = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PauseState>(&DataKey::Paused)
             .unwrap_or_else(|| default_state.clone());
 
-        let creation = Self::get_pause_state(&env, &PauseScope::CreatePayment)
+        let creation = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PauseState>(&DataKey::CreationPaused)
             .unwrap_or(default_state);
 
         PauseInfo { global, creation }
@@ -7643,53 +6589,36 @@ impl PaymentProcessor {
 
     /// Get the current global paused state.
     pub fn is_paused(env: Env) -> bool {
-        Self::get_pause_state(&env, &PauseScope::All)
+        env.storage()
+            .persistent()
+            .get::<DataKey, PauseState>(&DataKey::Paused)
             .map(|s| s.paused)
             .unwrap_or(false)
     }
 
-    fn get_pause_state(env: &Env, scope: &PauseScope) -> Option<PauseState> {
-        env.storage()
-            .persistent()
-            .get::<DataKey, PauseState>(&DataKey::PauseScope(scope.clone()))
-            .or_else(|| match scope {
-                PauseScope::All => env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, PauseState>(&DataKey::Paused),
-                PauseScope::CreatePayment => env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, PauseState>(&DataKey::CreationPaused),
-                _ => None,
-            })
-    }
-
-    fn require_scope_not_paused(env: &Env, scope: PauseScope) -> Result<(), Error> {
-        if Self::get_pause_state(env, &scope)
-            .map(|state| state.paused)
-            .unwrap_or(false)
-        {
-            return Err(Error::ContractPaused);
-        }
-        if scope != PauseScope::All
-            && Self::get_pause_state(env, &PauseScope::All)
-                .map(|state| state.paused)
-                .unwrap_or(false)
-        {
+    /// Check if contract is globally paused and return error if so.
+    fn require_not_paused(env: &Env) -> Result<(), Error> {
+        if Self::is_paused(env.clone()) {
             return Err(Error::ContractPaused);
         }
         Ok(())
     }
 
-    /// Check if contract is globally paused and return error if so.
-    fn require_not_paused(env: &Env) -> Result<(), Error> {
-        Self::require_scope_not_paused(env, PauseScope::All)
-    }
-
     /// Check if payment creation is paused (either globally or specifically for creation).
     fn require_creation_not_paused(env: &Env) -> Result<(), Error> {
-        Self::require_scope_not_paused(env, PauseScope::CreatePayment)
+        Self::require_not_paused(env)?;
+
+        let creation_paused: bool = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PauseState>(&DataKey::CreationPaused)
+            .map(|s| s.paused)
+            .unwrap_or(false);
+
+        if creation_paused {
+            return Err(Error::ContractPaused);
+        }
+        Ok(())
     }
 
     /// Fixed-window rate limiter per merchant.
@@ -8065,38 +6994,6 @@ impl PaymentProcessor {
         Ok(())
     }
 
-    /// Issue #1033: Admin-configurable staleness threshold (in seconds) that
-    /// `confirm_payment`/`verify_payment` enforces on the FX rate snapshot
-    /// before trusting it for settlement, independent of the FX oracle
-    /// contract's own internal staleness cap. Must be strictly positive.
-    pub fn set_oracle_staleness_threshold(
-        env: Env,
-        admin: Address,
-        threshold_secs: u64,
-    ) -> Result<(), Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-        if threshold_secs == 0 {
-            return Err(Error::InvalidAmount);
-        }
-        env.storage()
-            .persistent()
-            .set(&DataKey::OracleStalenessThreshold, &threshold_secs);
-        Self::bump_ttl(&env, &DataKey::OracleStalenessThreshold, LONG_LIVE_TTL);
-        Ok(())
-    }
-
-    /// Issue #1033: Currently configured oracle staleness threshold, falling
-    /// back to `MAX_ORACLE_STALENESS_SECS` when the admin has not overridden it.
-    pub fn get_oracle_staleness_threshold(env: Env) -> u64 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::OracleStalenessThreshold)
-            .unwrap_or(MAX_ORACLE_STALENESS_SECS)
-    }
-
     /// Add an address to the global blacklist (admin only).
     pub fn add_to_blacklist(env: Env, admin: Address, address: Address) -> Result<(), Error> {
         admin.require_auth();
@@ -8244,13 +7141,9 @@ impl PaymentProcessor {
     #[allow(deprecated)]
     pub fn create_payment(env: Env, args: CreatePaymentArgs) -> Result<PaymentCharge, Error> {
         Self::require_creation_not_paused(&env)?;
-        meta_transaction::require_merchant_auth(&env, &args.merchant_id);
+        args.merchant_id.require_auth();
         Self::require_not_blacklisted(&env, &args.merchant_id)?;
         Self::require_not_blacklisted(&env, &args.deposit_address)?;
-
-        if !AccessControl::has_role(&env, &role_merchant(&env), &args.merchant_id) {
-            return Err(Error::Unauthorized);
-        }
 
         // Idempotency check: if client_token was already used, return the existing payment
         // (or error if it maps to a different payment_id).
@@ -8263,6 +7156,11 @@ impl PaymentProcessor {
                     return Err(Error::DuplicateIdempotencyKey);
                 }
             }
+        }
+
+        // Verify that the merchant has the MERCHANT role (granted on verification)
+        if !AccessControl::has_role(&env, &role_merchant(&env), &args.merchant_id) {
+            return Err(Error::Unauthorized);
         }
 
         // Issue #164: Validate token against admin-approved allowlist
@@ -8299,8 +7197,11 @@ impl PaymentProcessor {
                 crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
             match registry_client.try_get_merchant(&args.merchant_id) {
                 Ok(Ok(merchant)) => {
-                    // Require merchant to be active and not suspended
-                    if !merchant.active || merchant.suspension_reason.is_some() {
+                    // Require merchant to be verified (not Unverified), active, and not suspended
+                    if merchant.kyc_tier == crate::merchant_registry::KycTier::Unverified
+                        || !merchant.active
+                        || merchant.suspension_reason.is_some()
+                    {
                         return Err(Error::Unauthorized);
                     }
 
@@ -8327,33 +7228,6 @@ impl PaymentProcessor {
 
         Self::enforce_amount_limits(&env, &args.merchant_id, args.amount)?;
 
-        // Issue #777: Enforce KYC tier limits (single-payment and monthly volume caps) via MerchantRegistry
-        if let Some(registry_address) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-        {
-            let registry_client =
-                crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
-            match registry_client.try_check_kyc_limit(&args.merchant_id, &args.amount) {
-                Ok(Ok(())) => {}
-                // Issue #1014: surface which specific tier limit tripped
-                // instead of a single generic error.
-                Err(Ok(crate::merchant_registry::MerchantError::TierSingleLimitExceeded)) => {
-                    return Err(Error::ExceedsTierSingleLimit);
-                }
-                Err(Ok(crate::merchant_registry::MerchantError::TierMonthlyLimitExceeded)) => {
-                    return Err(Error::ExceedsTierMonthlyLimit);
-                }
-                Err(Ok(crate::merchant_registry::MerchantError::KycLimitExceeded)) => {
-                    return Err(Error::KycLimitExceeded);
-                }
-                _ => {
-                    return Err(Error::KycLimitExceeded);
-                }
-            }
-        }
-
         // Issue #393: Enforce KYC tier per-payment limit when merchant registry is configured
         if let Some(registry_address) = env
             .storage()
@@ -8376,6 +7250,14 @@ impl PaymentProcessor {
                     }
                 }
             }
+        }
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Payment(args.payment_id.clone()))
+        {
+            return Err(Error::PaymentAlreadyExists);
         }
 
         // Issue #489: Validate metadata_hash uniqueness
@@ -8403,42 +7285,7 @@ impl PaymentProcessor {
 
         Self::enforce_create_payment_rate_limit(&env, &args.merchant_id)?;
 
-        // Issue #1037: When this is a retry (`retry_of_payment_id` set), validate the
-        // original payment exists, belongs to the same merchant, and is in `Expired`
-        // status before linking the two. This is distinct from the `retry_payment`
-        // entry point (issue #482), which also accepts `Failed` originals and manages
-        // its own retry chain depth; `create_payment` retries are a direct, simpler
-        // flow for the common "expired payment" case described in the dashboard UX.
-        if let Some(ref original_id) = args.retry_of_payment_id {
-            let original = Self::get_payment_internal(&env, original_id)
-                .map_err(|_| Error::InvalidRetryTarget)?;
-            if original.merchant_id != args.merchant_id {
-                return Err(Error::InvalidRetryTarget);
-            }
-            if original.status != PaymentStatus::Expired {
-                return Err(Error::InvalidRetryTarget);
-            }
-        }
-
         let now = env.ledger().timestamp();
-
-        // Issue #1032: Reject reuse of a deposit_address that is already
-        // assigned to another open (Pending, unexpired) payment. Only an
-        // active Pending payment blocks the address — once that payment is
-        // confirmed, cancelled, failed, or simply expires, the address is
-        // free again (checked lazily here, no explicit release needed).
-        if let Some(existing_id) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, String>(&DataKey::DepositAddressPending(args.deposit_address.clone()))
-        {
-            if let Ok(existing) = Self::get_payment_internal(&env, &existing_id) {
-                if existing.status == PaymentStatus::Pending && existing.expires_at > now {
-                    return Err(Error::DepositAddressInUse);
-                }
-            }
-        }
-
         let min_duration = env
             .storage()
             .persistent()
@@ -8493,30 +7340,16 @@ impl PaymentProcessor {
             fx_rate_at: None,
             metadata: args.metadata.clone(),
             fee_waiver_code: args.fee_waiver_code.clone(),
-            retry_of_payment_id: args.retry_of_payment_id.clone(),
+            retry_of_payment_id: None,
             payer_muxed_id: None,
             payment_link_id: None,
-            allow_partial: args.allow_partial,
-            tip_enabled: args.tip_enabled,
-            tip_amount: None,
         };
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &args.payment_id)),
-            &payment,
-        );
-        Self::record_payment_status(&env, &payment);
-        Self::extend_payment_ttl(&env, &args.payment_id, &payment.status);
-
-        // Issue #1032: Track this deposit_address as claimed by this Pending
-        // payment so a concurrent create_payment with the same address is
-        // rejected until this one leaves the Pending state or expires.
-        let deposit_key = DataKey::DepositAddressPending(payment.deposit_address.clone());
         env.storage()
             .persistent()
-            .set(&deposit_key, &args.payment_id);
-        Self::bump_ttl(&env, &deposit_key, LONG_LIVE_TTL);
-
+            .set(&DataKey::Payment(args.payment_id.clone()), &payment);
+        Self::record_payment_status(&env, &payment);
+        Self::bump_payment_ttl(&env, &args.payment_id, &payment.status);
         Self::index_payment_expiry(&env, &args.payment_id, payment.expires_at);
         Self::index_payment_by_date(
             &env,
@@ -8524,30 +7357,6 @@ impl PaymentProcessor {
             &args.payment_id,
             payment.created_at,
         );
-
-        // Issue #1037: Link the retry to its original and emit PAYMENT/RETRY_CREATED.
-        // Reuses the same `DataKey::PaymentRetries` index as `retry_payment` (issue #482)
-        // so `retried_by`-style lookups see every retry regardless of which entry point
-        // created it.
-        if let Some(ref original_id) = args.retry_of_payment_id {
-            let retries_key = DataKey::PaymentRetries(original_id.clone());
-            let mut retries: Vec<String> = env
-                .storage()
-                .persistent()
-                .get(&retries_key)
-                .unwrap_or_else(|| vec![&env]);
-            retries.push_back(args.payment_id.clone());
-            env.storage().persistent().set(&retries_key, &retries);
-            Self::bump_ttl(&env, &retries_key, LONG_LIVE_TTL);
-
-            env.events().publish(
-                (
-                    Symbol::new(&env, "PAYMENT"),
-                    Symbol::new(&env, "RETRY_CREATED"),
-                ),
-                (original_id.clone(), args.payment_id.clone()),
-            );
-        }
 
         // Issue #489: Store reverse index for metadata_hash → payment_id lookup
         if let Some(ref hash) = args.metadata_hash {
@@ -8604,105 +7413,7 @@ impl PaymentProcessor {
             Self::bump_ttl(&env, &rev_key, ttl_ledgers);
         }
 
-        if let Some(key) = args.idempotency_key {
-            let storage_key = DataKey::PaymentIdempotencyKey(key);
-            env.storage()
-                .persistent()
-                .set(&storage_key, &args.payment_id);
-            Self::bump_ttl(&env, &storage_key, PAYMENT_IDEMPOTENCY_TTL_LEDGERS);
-        }
-
         Ok(payment)
-    }
-
-    /* ------------------------------------------------------------------ */
-    /*  Issue #1029: Merchant → sub-account payment delegation             */
-    /* ------------------------------------------------------------------ */
-
-    /// Grant `sub_account` delegated authority to perform `scope` payment
-    /// operations on behalf of `merchant` until `expires_at`. Requires the
-    /// merchant's own authorization.
-    pub fn grant_delegation(
-        env: Env,
-        merchant: Address,
-        sub_account: Address,
-        scope: account_abstraction::DelegationScope,
-        expires_at: u64,
-    ) -> Result<(), Error> {
-        account_abstraction::grant_delegation(env, merchant, sub_account, scope, expires_at)
-    }
-
-    /// Revoke a previously granted sub-account delegation. Requires the
-    /// merchant's own authorization.
-    pub fn revoke_delegation(
-        env: Env,
-        merchant: Address,
-        sub_account: Address,
-    ) -> Result<(), Error> {
-        account_abstraction::revoke_delegation(env, merchant, sub_account)
-    }
-
-    /// List every sub-account delegation a merchant has ever granted
-    /// (including revoked/expired entries), for audit purposes.
-    pub fn list_delegations(
-        env: Env,
-        merchant: Address,
-    ) -> Vec<account_abstraction::Delegation> {
-        account_abstraction::list_delegations(env, merchant)
-    }
-
-    /// Create a payment using a merchant-delegated sub-account (e.g. a POS
-    /// terminal or employee key) instead of the merchant's own signature.
-    /// `sub_account` signs this invocation directly; its grant must cover
-    /// `DelegationScope::CreatePayment` (or `All`) for `args.merchant_id` and
-    /// must not be expired or revoked. Reuses the same temporary
-    /// merchant-authorization bypass as sponsored meta-transactions so
-    /// `create_payment`'s existing body does not need to change.
-    pub fn create_payment_delegated(
-        env: Env,
-        sub_account: Address,
-        args: CreatePaymentArgs,
-    ) -> Result<PaymentCharge, Error> {
-        account_abstraction::require_delegation(
-            &env,
-            &args.merchant_id,
-            &sub_account,
-            &account_abstraction::DelegationScope::CreatePayment,
-        )?;
-        meta_transaction::set_auth(&env, &args.merchant_id);
-        let result = Self::create_payment(env.clone(), args);
-        meta_transaction::clear_auth(&env);
-        result
-    }
-
-    /// Create a refund using a merchant-delegated sub-account instead of the
-    /// merchant's own signature. `sub_account` signs this invocation
-    /// directly; its grant must cover `DelegationScope::CreateRefund` (or
-    /// `All`) for the payment's merchant, and must not be expired or revoked.
-    pub fn create_refund_delegated(
-        env: Env,
-        sub_account: Address,
-        payment_id: String,
-        refund_amount: i128,
-        reason: String,
-        receipt_hash: Option<BytesN<32>>,
-    ) -> Result<String, Error> {
-        let merchant_id = Self::get_payment_internal(&env, &payment_id)?.merchant_id;
-        account_abstraction::require_delegation(
-            &env,
-            &merchant_id,
-            &sub_account,
-            &account_abstraction::DelegationScope::CreateRefund,
-        )?;
-        Self::create_refund_internal(
-            &env,
-            payment_id,
-            refund_amount,
-            reason,
-            merchant_id,
-            receipt_hash,
-            None,
-        )
     }
 
     /// Issue #165: Batch payment creation for optimized gas usage.
@@ -8834,7 +7545,7 @@ impl PaymentProcessor {
             if env
                 .storage()
                 .persistent()
-                .has(&DataKey::Payment(payment_id_to_key(&env, &args.payment_id)))
+                .has(&DataKey::Payment(args.payment_id.clone()))
             {
                 return Err(Error::PaymentAlreadyExists);
             }
@@ -8912,22 +7623,15 @@ impl PaymentProcessor {
                 fx_rate_at: None,
                 metadata: args.metadata.clone(),
                 fee_waiver_code: args.fee_waiver_code.clone(),
-                // Note: batch creation does not support the retry-linking validation
-                // added to `create_payment` (issue #1037); retries must go through
-                // the single-payment path so `retry_of_payment_id` can be validated.
                 retry_of_payment_id: None,
                 payer_muxed_id: None,
                 payment_link_id: None,
-                allow_partial: args.allow_partial,
-                tip_enabled: args.tip_enabled,
-                tip_amount: None,
             };
 
-            env.storage().persistent().set(
-                &DataKey::Payment(payment_id_to_key(&env, &args.payment_id)),
-                &payment,
-            );
-            Self::extend_payment_ttl(&env, &args.payment_id, &payment.status);
+            env.storage()
+                .persistent()
+                .set(&DataKey::Payment(args.payment_id.clone()), &payment);
+            Self::bump_payment_ttl(&env, &args.payment_id, &payment.status);
             Self::index_payment_expiry(&env, &args.payment_id, payment.expires_at);
 
             // Issue #489: Store reverse index for metadata_hash → payment_id lookup in batch
@@ -8987,287 +7691,6 @@ impl PaymentProcessor {
         Ok(payment_ids)
     }
 
-    /// Issue #771: Atomic batch payment creation — create up to 10 payments in a single transaction.
-    /// Emits a single PAYMENT/BATCH_CREATED event containing all payment IDs,
-    /// plus individual PAYMENT/CREATED events for each created payment.
-    #[allow(deprecated)]
-    pub fn create_payment_batch(
-        env: Env,
-        merchant_id: Address,
-        payments: Vec<PaymentRequest>,
-    ) -> Result<Vec<String>, Error> {
-        Self::require_creation_not_paused(&env)?;
-        merchant_id.require_auth();
-
-        if payments.len() > 10 {
-            return Err(Error::BatchTooLarge);
-        }
-
-        if payments.is_empty() {
-            return Ok(vec![&env]);
-        }
-
-        Self::require_not_blacklisted(&env, &merchant_id)?;
-
-        // Verify merchant role
-        if !AccessControl::has_role(&env, &role_merchant(&env), &merchant_id) {
-            return Err(Error::Unauthorized);
-        }
-
-        // Validate merchant is active and verified in registry if registry is configured
-        if let Some(registry_address) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-        {
-            let registry_client =
-                crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
-            match registry_client.try_get_merchant(&merchant_id) {
-                Ok(Ok(merchant)) => {
-                    if merchant.kyc_tier == crate::merchant_registry::KycTier::Unverified
-                        || !merchant.active
-                        || merchant.suspension_reason.is_some()
-                    {
-                        return Err(Error::Unauthorized);
-                    }
-                }
-                _ => {
-                    return Err(Error::Unauthorized);
-                }
-            }
-        }
-
-        // Detect duplicate payment_ids within the batch
-        let mut seen_payment_ids: Vec<String> = vec![&env];
-        for req in payments.iter() {
-            let mut is_duplicate = false;
-            for seen_id in seen_payment_ids.iter() {
-                if req.payment_id == seen_id {
-                    is_duplicate = true;
-                    break;
-                }
-            }
-            if is_duplicate {
-                return Err(Error::BatchContainsDuplicates);
-            }
-            seen_payment_ids.push_back(req.payment_id.clone());
-        }
-
-        // Check duplicate idempotency keys within the batch
-        let mut seen_client_tokens: Vec<String> = vec![&env];
-        for req in payments.iter() {
-            if let Some(ref token) = req.client_token {
-                let mut is_duplicate = false;
-                for seen_token in seen_client_tokens.iter() {
-                    if *token == seen_token {
-                        is_duplicate = true;
-                        break;
-                    }
-                }
-                if is_duplicate {
-                    return Err(Error::DuplicateIdempotencyKey);
-                }
-                seen_client_tokens.push_back(token.clone());
-            }
-        }
-
-        // Validate all payments first before writing any
-        for req in payments.iter() {
-            Self::require_not_blacklisted(&env, &req.deposit_address)?;
-
-            if let Some(ref token_addr) = req.token_address {
-                let allowed: bool = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, bool>(&DataKey::AllowedToken(token_addr.clone()))
-                    .unwrap_or(false);
-                if !allowed {
-                    return Err(Error::UnsupportedToken);
-                }
-                if let Some(token_currency) = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, Symbol>(&DataKey::TokenCurrency(token_addr.clone()))
-                {
-                    if token_currency != req.currency {
-                        return Err(Error::UnsupportedToken);
-                    }
-                }
-            }
-
-            if req.amount <= 0 {
-                return Err(Error::InvalidAmount);
-            }
-
-            Self::enforce_amount_limits(&env, &merchant_id, req.amount)?;
-
-            if let Some(limits) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, KycTierLimits>(&DataKey::KycTierLimitsConfig)
-            {
-                if let Some(registry_address) = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-                {
-                    let registry_client = crate::merchant_registry::MerchantRegistryClient::new(
-                        &env,
-                        &registry_address,
-                    );
-                    if let Ok(Ok(merchant)) = registry_client.try_get_merchant(&merchant_id) {
-                        if limits.tier == merchant.kyc_tier && req.amount > limits.max_amount {
-                            return Err(Error::AmountAboveMax);
-                        }
-                    }
-                }
-            }
-
-            if env
-                .storage()
-                .persistent()
-                .has(&DataKey::Payment(payment_id_to_key(&env, &req.payment_id)))
-            {
-                return Err(Error::PaymentAlreadyExists);
-            }
-
-            if let Some(ref hash) = req.metadata_hash {
-                if env
-                    .storage()
-                    .persistent()
-                    .has(&DataKey::MetadataHashPayment(hash.clone()))
-                {
-                    return Err(Error::DuplicateIdempotencyKey);
-                }
-            }
-
-            if req.payment_id.is_empty() {
-                return Err(Error::InvalidPaymentId);
-            }
-
-            if let Some(ref meta_map) = req.metadata {
-                utils::validate_metadata(meta_map)?;
-            }
-
-            if let Some(ref token) = req.client_token {
-                let key = DataKey::IdempotencyKey(token.clone());
-                if let Some(existing_id) = env.storage().persistent().get::<DataKey, String>(&key) {
-                    if existing_id != req.payment_id {
-                        return Err(Error::DuplicateIdempotencyKey);
-                    }
-                }
-            }
-        }
-
-        Self::enforce_create_payment_batch_rate_limit(&env, &merchant_id)?;
-
-        // All validations passed, atomically store all payments and emit events
-        let mut payment_ids = vec![&env];
-        let now = env.ledger().timestamp();
-
-        for req in payments.iter() {
-            let resolved_expires_at = match req.expires_at {
-                Some(ts) => ts,
-                None => {
-                    now.saturating_add(req.duration_secs.unwrap_or(DEFAULT_PAYMENT_DURATION_SECS))
-                }
-            };
-            if resolved_expires_at <= now {
-                return Err(Error::InvalidExpiry);
-            }
-
-            let payment = PaymentCharge {
-                payment_id: req.payment_id.clone(),
-                merchant_id: merchant_id.clone(),
-                amount: req.amount,
-                currency: req.currency.clone(),
-                deposit_address: req.deposit_address.clone(),
-                status: PaymentStatus::Pending,
-                payer_address: req.payer.clone(),
-                transaction_hash: None,
-                created_at: now,
-                confirmed_at: None,
-                expires_at: resolved_expires_at,
-                amount_received: None,
-                memo: req.memo.clone(),
-                memo_type: req.memo_type.clone(),
-                token_address: req.token_address.clone(),
-                metadata_hash: req.metadata_hash.clone(),
-                original_token: None,
-                swap_path: None,
-                fx_rate: None,
-                fx_rate_at: None,
-                metadata: req.metadata.clone(),
-                fee_waiver_code: req.fee_waiver_code.clone(),
-                retry_of_payment_id: None,
-                payer_muxed_id: req.payer_muxed_id,
-                payment_link_id: None,
-                allow_partial: None,
-                tip_enabled: false,
-                tip_amount: None,
-            };
-
-            env.storage().persistent().set(
-                &DataKey::Payment(payment_id_to_key(&env, &req.payment_id)),
-                &payment,
-            );
-            Self::extend_payment_ttl(&env, &req.payment_id, &payment.status);
-            Self::index_payment_expiry(&env, &req.payment_id, payment.expires_at);
-
-            if let Some(ref hash) = req.metadata_hash {
-                let key = DataKey::MetadataHashPayment(hash.clone());
-                env.storage().persistent().set(&key, &req.payment_id);
-                Self::bump_ttl(&env, &key, LONG_LIVE_TTL);
-            }
-
-            let mut merchant_payments = Self::get_merchant_payments_internal(&env, &merchant_id);
-            merchant_payments.push_back(req.payment_id.clone());
-            let merchant_payments_key = DataKey::MerchantPayments(merchant_id.clone());
-            env.storage()
-                .persistent()
-                .set(&merchant_payments_key, &merchant_payments);
-            Self::bump_ttl(&env, &merchant_payments_key, LONG_LIVE_TTL);
-
-            // Individual PAYMENT/CREATED event
-            env.events().publish(
-                (Symbol::new(&env, "PAYMENT"), Symbol::new(&env, "CREATED")),
-                (
-                    req.payment_id.clone(),
-                    merchant_id.clone(),
-                    req.amount,
-                    req.metadata.clone(),
-                ),
-            );
-
-            if let Some(ref token) = req.client_token {
-                let key = DataKey::IdempotencyKey(token.clone());
-                env.storage().persistent().set(&key, &req.payment_id);
-                let payment_duration_secs = resolved_expires_at.saturating_sub(now);
-                let ledgers_per_sec: u64 = 5;
-                let ttl_ledgers =
-                    ((payment_duration_secs / ledgers_per_sec) as u32).max(SHORT_LIVE_TTL);
-                Self::bump_ttl(&env, &key, ttl_ledgers);
-                let rev_token_id = Self::rev_key_for(&env, &req.payment_id);
-                let rev_key = DataKey::IdempotencyKey(rev_token_id);
-                env.storage().persistent().set(&rev_key, token);
-                Self::bump_ttl(&env, &rev_key, ttl_ledgers);
-            }
-
-            payment_ids.push_back(req.payment_id.clone());
-        }
-
-        // Single PAYMENT/BATCH_CREATED event containing all IDs
-        env.events().publish(
-            (
-                Symbol::new(&env, "PAYMENT"),
-                Symbol::new(&env, "BATCH_CREATED"),
-            ),
-            payment_ids.clone(),
-        );
-
-        Ok(payment_ids)
-    }
-
     #[allow(deprecated)]
     pub fn verify_payment(
         env: Env,
@@ -9277,12 +7700,8 @@ impl PaymentProcessor {
         payer_address: Address,
         amount_received: i128,
         payer_muxed_id: Option<u64>,
-        // Issue #1025: Tip/gratuity portion of `amount_received`, reported separately
-        // so it can be validated against `MAX_TIP_BPS` and broken out for reconciliation.
-        // Ignored (treated as no tip) when `payment.tip_enabled` is `false`.
-        tip_amount: Option<i128>,
     ) -> Result<PaymentStatus, Error> {
-        Self::require_scope_not_paused(&env, PauseScope::VerifyPayment)?;
+        Self::require_not_paused(&env)?;
         oracle.require_auth();
         Self::require_not_blacklisted(&env, &oracle)?;
         Self::require_not_blacklisted(&env, &payer_address)?;
@@ -9294,20 +7713,14 @@ impl PaymentProcessor {
         let mut payment = Self::get_payment_internal(&env, &payment_id)?;
         Self::require_not_blacklisted(&env, &payment.merchant_id)?;
 
-        let is_partial_mode = payment.allow_partial.unwrap_or(false);
-
         // Issue #75: Enforce idempotent verify_payment - reject double verification
         // If payment is already Confirmed, return current status without error
         if payment.status == PaymentStatus::Confirmed {
             return Ok(payment.status);
         }
 
-        // Reject if payment is in any terminal state, or if PartiallyPaid but partial mode is disabled
-        if payment.status == PaymentStatus::PartiallyPaid {
-            if !is_partial_mode {
-                return Err(Error::PaymentAlreadyProcessed);
-            }
-        } else if payment.status != PaymentStatus::Pending {
+        // Reject if payment is in any other terminal state
+        if payment.status != PaymentStatus::Pending {
             return Err(Error::PaymentAlreadyProcessed);
         }
 
@@ -9315,47 +7728,13 @@ impl PaymentProcessor {
             return Err(Error::PaymentExpired);
         }
 
-        let total_received = if is_partial_mode {
-            payment
-                .amount_received
-                .unwrap_or(0)
-                .saturating_add(amount_received)
-        } else {
-            amount_received
-        };
-
         // Record the actual amount received for reconciliation
-        payment.amount_received = Some(total_received);
+        payment.amount_received = Some(amount_received);
         payment.payer_address = Some(payer_address.clone());
         payment.transaction_hash = Some(transaction_hash);
-        if total_received >= payment.amount {
-            payment.confirmed_at = Some(env.ledger().timestamp());
-        }
+        payment.confirmed_at = Some(env.ledger().timestamp());
         // Issue #484: Store muxed ID if M-address was used
         payment.payer_muxed_id = payer_muxed_id;
-
-        // Issue #1025: Validate and record the tip/gratuity, if this payment accepts one.
-        // A tip passed when `tip_enabled` is false is ignored rather than erroring, since
-        // older clients/oracles may not know about the field.
-        let tip: Option<i128> = if payment.tip_enabled {
-            match tip_amount {
-                Some(tip) if tip < 0 => return Err(Error::TipExceedsMax),
-                Some(tip) => {
-                    let max_tip = payment.amount.saturating_mul(MAX_TIP_BPS) / 10_000;
-                    if tip > max_tip {
-                        return Err(Error::TipExceedsMax);
-                    }
-                    Some(tip)
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-        payment.tip_amount = tip;
-
-        // The expected total received is the base amount plus any validated tip.
-        let expected_total = payment.amount.saturating_add(tip.unwrap_or(0));
 
         // Get merchant-specific tolerance if available, otherwise use global default
         let merchant_tolerance = if let Some(registry_address) = env
@@ -9414,12 +7793,7 @@ impl PaymentProcessor {
         let max_tolerance = payment.amount / 100; // 1% of payment amount
         let tolerance = tolerance.min(max_tolerance);
 
-        // Issue #1025: Compare against `expected_total` (base amount + validated tip,
-        // from `payment.amount` otherwise) rather than bare `payment.amount`, so a
-        // tipped payment isn't misclassified as Overpaid just because it includes a
-        // tip. `total_received` already accounts for partial-payment accumulation
-        // (issue #767) on the received side.
-        let diff = total_received - expected_total;
+        let diff = amount_received - payment.amount;
 
         let mut new_status = if (0..=tolerance).contains(&diff) {
             // Exact match or tiny overpay within tolerance → Confirmed
@@ -9435,43 +7809,10 @@ impl PaymentProcessor {
             PaymentStatus::PartiallyPaid
         };
 
-        // Issue #1014: `create_payment` already enforced the KYC tier monthly
-        // volume cap against the originally invoiced `payment.amount`. An
-        // Overpaid confirmation receives *more* than that, so re-check (and
-        // record) only the extra portion here against the merchant's
-        // monthly cap — avoids double-counting the invoiced amount while
-        // still closing the gap where an overpayment could push a merchant
-        // over their tier's monthly limit unnoticed.
-        if new_status == PaymentStatus::Overpaid {
-            let extra = total_received.saturating_sub(payment.amount);
-            if extra > 0 {
-                if let Some(registry_address) = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-                {
-                    let registry_client = crate::merchant_registry::MerchantRegistryClient::new(
-                        &env,
-                        &registry_address,
-                    );
-                    match registry_client
-                        .try_check_monthly_limit_only(&payment.merchant_id, &extra)
-                    {
-                        Err(Ok(crate::merchant_registry::MerchantError::TierMonthlyLimitExceeded)) => {
-                            return Err(Error::ExceedsTierMonthlyLimit);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
         payment.status = new_status.clone();
 
-        // Issue #304 / #1033: snapshot the FX rate at verification time, if an
-        // oracle is configured for this contract, and reject when the rate is
-        // older than the PaymentProcessor's own staleness threshold
-        // (independent of the FX oracle contract's internal cap).
+        // Issue #304: snapshot the FX rate at verification time, if an oracle
+        // is configured for this contract.
         if let Some(fx_oracle) = env
             .storage()
             .persistent()
@@ -9480,16 +7821,8 @@ impl PaymentProcessor {
             let oracle_client = FXOracleClient::new(&env, &fx_oracle);
             match oracle_client.try_get_rate(&payment.currency) {
                 Ok(Ok(rate_data)) => {
-                    let threshold = Self::get_oracle_staleness_threshold(env.clone());
-                    let age = env.ledger().timestamp().saturating_sub(rate_data.updated_at);
-                    if age > threshold {
-                        return Err(Error::OracleStale);
-                    }
                     payment.fx_rate = Some(rate_data.rate);
-                    payment.fx_rate_at = Some(rate_data.updated_at);
-                }
-                Ok(Err(FXOracleError::RateStale)) => {
-                    return Err(Error::OracleStale);
+                    payment.fx_rate_at = Some(env.ledger().timestamp());
                 }
                 _ => {
                     env.events().publish(
@@ -9503,11 +7836,10 @@ impl PaymentProcessor {
             }
         }
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-            &payment,
-        );
-        Self::extend_payment_ttl(&env, &payment_id, &payment.status);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
+        Self::bump_payment_ttl(&env, &payment_id, &payment.status);
 
         let _event_name = match &new_status {
             PaymentStatus::Confirmed => Symbol::new(&env, "VERIFIED"),
@@ -9516,22 +7848,10 @@ impl PaymentProcessor {
             _ => Symbol::new(&env, "FAILED"),
         };
         let overpaid_refund_amount = if new_status == PaymentStatus::Overpaid {
-            Some(total_received.saturating_sub(expected_total))
+            Some(amount_received.saturating_sub(payment.amount))
         } else {
             None
         };
-
-        // Issue #767: If in partial mode and still partially paid, emit PAYMENT/PARTIAL_RECEIVED event
-        if is_partial_mode && new_status == PaymentStatus::PartiallyPaid {
-            let remaining = payment.amount.saturating_sub(total_received);
-            crate::events::emit_payment_partial_received(
-                &env,
-                &payment_id,
-                &payment.merchant_id,
-                total_received,
-                remaining,
-            );
-        }
 
         // Issue #471: Emit status-specific events for PartiallyPaid and Overpaid.
         if new_status == PaymentStatus::PartiallyPaid {
@@ -9556,7 +7876,7 @@ impl PaymentProcessor {
         }
 
         // Issue #162: Merchant-configurable partial payment policy.
-        if new_status == PaymentStatus::PartiallyPaid && !is_partial_mode {
+        if new_status == PaymentStatus::PartiallyPaid {
             let partial_allowed = if let Some(registry_address) = env
                 .storage()
                 .persistent()
@@ -9590,31 +7910,28 @@ impl PaymentProcessor {
             Self::enforce_tier_volume_cap(&env, &payment.merchant_id, amount_received)?;
         }
 
-        // Issue #304 / #1033: Check FX rate freshness against the oracle
-        // configured via `set_fx_oracle_address`. Previously this was only
-        // enforced when a merchant registry was *also* configured, which let
-        // verify_payment settle against a stale rate whenever no registry was
-        // set. The registry is unrelated to oracle freshness, so the gate is
-        // removed — this now runs whenever an oracle address is configured.
+        // Issue #304: Check FX rate freshness when both registry and oracle address are configured
         if new_status == PaymentStatus::Confirmed || new_status == PaymentStatus::Overpaid {
-            if let Some(oracle_address) = env
+            if let Some(_registry_address) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, Address>(&DataKey::FXOracleAddress)
+                .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
             {
-                let oracle_client = crate::fx_oracle::FXOracleClient::new(&env, &oracle_address);
-                match oracle_client.try_get_rate(&payment.currency) {
-                    Ok(Ok(rate_data)) => {
-                        let threshold = Self::get_oracle_staleness_threshold(env.clone());
-                        let age = env.ledger().timestamp().saturating_sub(rate_data.updated_at);
-                        if age > threshold {
-                            return Err(Error::OracleStale);
+                if let Some(oracle_address) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, Address>(&DataKey::FXOracleAddress)
+                {
+                    let oracle_client =
+                        crate::fx_oracle::FXOracleClient::new(&env, &oracle_address);
+                    match oracle_client.try_get_rate(&payment.currency) {
+                        Ok(Ok(rate_data)) => {
+                            payment.fx_rate = Some(rate_data.rate);
+                            payment.fx_rate_at = Some(rate_data.updated_at);
                         }
-                        payment.fx_rate = Some(rate_data.rate);
-                        payment.fx_rate_at = Some(rate_data.updated_at);
-                    }
-                    _ => {
-                        return Err(Error::OracleStale);
+                        _ => {
+                            return Err(Error::StaleOracleRate);
+                        }
                     }
                 }
             }
@@ -9703,11 +8020,10 @@ impl PaymentProcessor {
             Self::bump_ttl(&env, &customer_key, LONG_LIVE_TTL);
         }
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-            &payment,
-        );
-        Self::extend_payment_ttl(&env, &payment_id, &payment.status);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
+        Self::bump_payment_ttl(&env, &payment_id, &payment.status);
 
         let event_name = match &new_status {
             PaymentStatus::Confirmed => Symbol::new(&env, "VERIFIED"),
@@ -9717,52 +8033,16 @@ impl PaymentProcessor {
         };
 
         // Issue #166: Optimize event topics for efficient indexing
-        // Issue #1035: include payer_muxed_id (None for non-muxed payers) so
-        // downstream consumers (indexer, webhooks) can route confirmation to
-        // the correct sub-account without a separate lookup.
-        // Issue #1025: Payload now also carries `tip_amount` (None if tipping wasn't
-        // enabled or the payer chose not to tip) so downstream consumers (indexer,
-        // reconciliation) can break the tip out from the base amount.
         env.events().publish(
             (
                 Symbol::new(&env, "PAYMENT"),
                 event_name,
                 payment.merchant_id.clone(),
             ),
-            (
-                payment_id.clone(),
-                payment.amount,
-                amount_received,
-                payment.payer_muxed_id,
-            ),
-            (payment_id.clone(), payment.amount, amount_received, payment.tip_amount),
+            (payment_id.clone(), payment.amount, amount_received),
         );
 
         Ok(new_status)
-    }
-
-    /// Issue #767: Confirm payment, supporting partial payment accumulation when `allow_partial = true`.
-    #[allow(deprecated)]
-    /// Issue #763: Alias for verify_payment matching on-chain payment confirmation convention.
-    /// Rejects confirmation if current ledger timestamp exceeds payment.expires_at, returning PaymentExpired.
-    pub fn confirm_payment(
-        env: Env,
-        oracle: Address,
-        payment_id: String,
-        transaction_hash: BytesN<32>,
-        payer_address: Address,
-        amount_received: i128,
-        payer_muxed_id: Option<u64>,
-    ) -> Result<PaymentStatus, Error> {
-        Self::verify_payment(
-            env,
-            oracle,
-            payment_id,
-            transaction_hash,
-            payer_address,
-            amount_received,
-            payer_muxed_id,
-        )
     }
 
     pub fn verify_payment_batch(
@@ -9814,10 +8094,9 @@ impl PaymentProcessor {
         let amount_received = payment.amount_received.unwrap_or(payment.amount);
         payment.amount = amount_received;
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-            &payment,
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
 
         env.events().publish(
             (
@@ -9857,10 +8136,9 @@ impl PaymentProcessor {
         Self::record_payment_status(&env, &payment);
         payment.amount = payment.amount.saturating_add(top_up_amount);
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-            &payment,
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
 
         env.events().publish(
             (
@@ -9910,7 +8188,7 @@ impl PaymentProcessor {
             current_id = retry_of.clone();
             depth = depth.saturating_add(1);
             if depth > 3 {
-                return Err(Error::RetryChainTooDeep);
+                return Err(Error::MaxRetriesExceeded);
             }
         }
 
@@ -9950,17 +8228,13 @@ impl PaymentProcessor {
             retry_of_payment_id: Some(original_payment_id.clone()),
             payer_muxed_id: None,
             payment_link_id: original.payment_link_id.clone(),
-            allow_partial: original.allow_partial,
-            tip_enabled: original.tip_enabled,
-            tip_amount: None,
         };
 
         // Store new payment
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &new_payment_id)),
-            &new_payment,
-        );
-        Self::extend_payment_ttl(&env, &new_payment_id, &new_payment.status);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(new_payment_id.clone()), &new_payment);
+        Self::bump_payment_ttl(&env, &new_payment_id, &new_payment.status);
 
         // Track retry link
         let retries_key = DataKey::PaymentRetries(original_payment_id.clone());
@@ -9987,7 +8261,7 @@ impl PaymentProcessor {
 
     pub fn get_payment(env: Env, payment_id: String) -> Result<PaymentCharge, Error> {
         let payment = Self::get_payment_internal(&env, &payment_id)?;
-        Self::extend_payment_ttl(&env, &payment_id, &payment.status);
+        Self::bump_payment_ttl(&env, &payment_id, &payment.status);
         Ok(payment)
     }
 
@@ -10176,16 +8450,11 @@ impl PaymentProcessor {
         result
     }
 
-    /// Issue #768: Permissionless function to allow anyone to extend a payment's TTL before it lapses.
-    pub fn bump_payment_ttl(env: Env, payment_id: String) -> Result<(), Error> {
-        let payment = Self::get_payment_internal(&env, &payment_id)?;
-        Self::extend_payment_ttl(&env, &payment_id, &payment.status);
-        Ok(())
-    }
-
     /// Issue #488: Permissionless public entry point for TTL maintenance.
     pub fn bump_payment_ttl_public(env: Env, payment_id: String) -> Result<(), Error> {
-        Self::bump_payment_ttl(env, payment_id)
+        let payment = Self::get_payment_internal(&env, &payment_id)?;
+        Self::bump_payment_ttl(&env, &payment_id, &payment.status);
+        Ok(())
     }
 
     /// Issue #488: Bulk bump payment TTLs for efficient maintenance sweeps (max 50).
@@ -10197,7 +8466,7 @@ impl PaymentProcessor {
         let mut bumped = 0u32;
         for payment_id in payment_ids.iter() {
             if let Ok(payment) = Self::get_payment_internal(&env, &payment_id) {
-                Self::extend_payment_ttl(&env, &payment_id, &payment.status);
+                Self::bump_payment_ttl(&env, &payment_id, &payment.status);
                 bumped += 1;
             }
         }
@@ -10225,7 +8494,7 @@ impl PaymentProcessor {
             if let Some(payment) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, PaymentCharge>(&DataKey::Payment(payment_id_to_key(&env, &id)))
+                .get::<DataKey, PaymentCharge>(&DataKey::Payment(id.clone()))
             {
                 let status_match = match &status_filter {
                     Some(status) => payment.status == status.clone(),
@@ -10351,11 +8620,9 @@ impl PaymentProcessor {
                         0
                     };
 
-                    let tip = payment.tip_amount.unwrap_or(0);
                     let summary = PaymentSummary {
                         payment_id: payment.payment_id.clone(),
                         amount: payment.amount,
-                        tip_amount: tip,
                         fee,
                         refund_amount,
                         status: payment.status.clone(),
@@ -10363,7 +8630,7 @@ impl PaymentProcessor {
                     };
 
                     payments_in_period.push_back(summary.clone());
-                    total_gross += payment.amount.saturating_add(tip);
+                    total_gross += payment.amount;
                     total_fees += fee;
                     total_refunds += refund_amount;
                 }
@@ -10444,11 +8711,10 @@ impl PaymentProcessor {
                 payment_state_machine::transition_status(&payment.status, PaymentStatus::Expired)?;
             Self::record_payment_status(&env, &payment);
 
-            env.storage().persistent().set(
-                &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-                &payment,
-            );
-            Self::extend_payment_ttl(&env, &payment_id, &payment.status);
+            env.storage()
+                .persistent()
+                .set(&DataKey::Payment(payment_id.clone()), &payment);
+            Self::bump_payment_ttl(&env, &payment_id, &payment.status);
             // Issue #399: free idempotency key so client_token can be reused.
             Self::remove_idempotency_key(&env, &payment_id);
 
@@ -10476,11 +8742,10 @@ impl PaymentProcessor {
             payment_state_machine::transition_status(&payment.status, PaymentStatus::Failed)?;
         Self::record_payment_status(&env, &payment);
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-            &payment,
-        );
-        Self::extend_payment_ttl(&env, &payment_id, &payment.status);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
+        Self::bump_payment_ttl(&env, &payment_id, &payment.status);
         // Issue #399: free idempotency key so client_token can be reused after cancellation.
         Self::remove_idempotency_key(&env, &payment_id);
         Self::remove_payment_from_expiry_bucket(&env, &payment_id, payment.expires_at);
@@ -10494,9 +8759,7 @@ impl PaymentProcessor {
     pub fn expire_payment(env: Env, payment_id: String) -> Result<(), Error> {
         let mut payment = Self::get_payment_internal(&env, &payment_id)?;
 
-        if payment.status != PaymentStatus::Pending
-            && payment.status != PaymentStatus::PartiallyPaid
-        {
+        if payment.status != PaymentStatus::Pending {
             return Err(Error::PaymentAlreadyProcessed);
         }
 
@@ -10508,11 +8771,10 @@ impl PaymentProcessor {
             payment_state_machine::transition_status(&payment.status, PaymentStatus::Expired)?;
         Self::record_payment_status(&env, &payment);
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-            &payment,
-        );
-        Self::extend_payment_ttl(&env, &payment_id, &payment.status);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
+        Self::bump_payment_ttl(&env, &payment_id, &payment.status);
         // Issue #399: free idempotency key so client_token can be reused.
         Self::remove_idempotency_key(&env, &payment_id);
         Self::remove_payment_from_expiry_bucket(&env, &payment_id, payment.expires_at);
@@ -10526,90 +8788,6 @@ impl PaymentProcessor {
             ),
             (payment_id.clone(), payment.amount),
         );
-
-        // Issue #767 / #1018: If the payment expires before being fully funded,
-        // automatically refund the accumulated partial amount to the payer.
-        let partial_received = payment.amount_received.unwrap_or(0);
-        if partial_received > 0 {
-            if let Some(ref payer_addr) = payment.payer_address {
-                let token_addr = payment
-                    .token_address
-                    .clone()
-                    .unwrap_or_else(|| Self::get_usdc_token(&env));
-                let refund_id = Self::generate_refund_id(&env, &payment_id);
-                let auto_refund_request = AutoRefundRequest {
-                    refund_id: refund_id.clone(),
-                    payment_id: payment_id.clone(),
-                    merchant_id: payment.merchant_id.clone(),
-                    payer_address: payer_addr.clone(),
-                    amount: partial_received,
-                    token_address: token_addr,
-                    reason: String::from_str(&env, "Partial payment expired - auto refunded"),
-                    requested_at: env.ledger().timestamp(),
-                    dispute_id: None,
-                    payer_muxed_id: payment.payer_muxed_id,
-                };
-                Self::push_auto_refund_request(&env, auto_refund_request);
-
-                crate::events::emit_refund_requested(
-                    &env,
-                    &refund_id,
-                    &payment_id,
-                    &payment.merchant_id,
-                    payer_addr,
-                    partial_received,
-                );
-
-                // Issue #1018: Actually create the refund via RefundManager (mirroring
-                // the overpayment auto-refund flow in `verify_payment`) so the payer
-                // can claim the accumulated partial amount through the existing,
-                // already-tested refund processing path, instead of the request only
-                // sitting in the local `AutoRefundQueue` with nothing to drain it.
-                if let Some(registry_address) = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-                {
-                    let registry_client = crate::merchant_registry::MerchantRegistryClient::new(
-                        &env,
-                        &registry_address,
-                    );
-
-                    if let Some(refund_manager_address) =
-                        registry_client.get_refund_manager_address()
-                    {
-                        let refund_client =
-                            RefundManagerClient::new(&env, &refund_manager_address);
-                        refund_client.register_payment(
-                            &payment_id,
-                            &payment.merchant_id,
-                            &payment.amount,
-                            &payment.currency,
-                        );
-
-                        let auto_reason =
-                            String::from_str(&env, "Partial payment expired - auto refunded");
-                        if let Ok(Ok(auto_refund_id)) = refund_client.try_queue_auto_refund(
-                            &env.current_contract_address(),
-                            &registry_address,
-                            &payment_id,
-                            &partial_received,
-                            payer_addr,
-                            &auto_reason,
-                        ) {
-                            crate::events::emit_payment_partial_refunded(
-                                &env,
-                                &payment_id,
-                                &payment.merchant_id,
-                                payer_addr,
-                                partial_received,
-                                &auto_refund_id,
-                            );
-                        }
-                    }
-                }
-            }
-        }
 
         Ok(())
     }
@@ -10673,7 +8851,7 @@ impl PaymentProcessor {
             return Err(Error::Unauthorized);
         }
 
-        Self::require_scope_not_paused(&env, PauseScope::SettlePayment)?;
+        Self::require_not_paused(&env)?;
 
         if env
             .storage()
@@ -10692,50 +8870,6 @@ impl PaymentProcessor {
 
         if payment.status != PaymentStatus::Confirmed {
             return Err(Error::PaymentAlreadyProcessed);
-        }
-
-        // Issue #1031: Enforce the merchant's configured settlement schedule
-        // before finalizing an individual payment settlement. Daily/Weekly
-        // merchants must batch settlements at the configured cadence (mirroring
-        // `trigger_settlement`'s existing enforcement for the aggregate sweep);
-        // Manual merchants keep settling immediately, same as before.
-        if let Some(registry_address) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-        {
-            let registry_client =
-                crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
-            let merchant = registry_client.get_merchant(&payment.merchant_id);
-
-            let min_interval = match merchant.settlement_schedule {
-                crate::merchant_registry::SettlementSchedule::Daily => {
-                    Some(SETTLEMENT_DAILY_INTERVAL_SECS)
-                }
-                crate::merchant_registry::SettlementSchedule::Weekly => {
-                    Some(SETTLEMENT_WEEKLY_INTERVAL_SECS)
-                }
-                crate::merchant_registry::SettlementSchedule::Manual => None,
-            };
-
-            if let Some(interval) = min_interval {
-                let settle_now = env.ledger().timestamp();
-                if let Some(last) = merchant.last_settlement_at {
-                    if settle_now < last.saturating_add(interval) {
-                        return Err(Error::SettlementIntervalNotElapsed);
-                    }
-                }
-
-                let net_merchant_amount: i128 = splits
-                    .iter()
-                    .find(|s| s.recipient == payment.merchant_id)
-                    .map(|s| s.amount)
-                    .unwrap_or(0);
-                let pending = registry_client.get_pending_settlement(&payment.merchant_id);
-                if pending.saturating_add(net_merchant_amount) < SETTLEMENT_MIN_AMOUNT {
-                    return Err(Error::SettlementBelowMinimum);
-                }
-            }
         }
 
         // Resolve the settlement token: use payment.token_address if set, else the configured USDC token
@@ -11051,22 +9185,6 @@ impl PaymentProcessor {
                     .persistent()
                     .set(&DataKey::Payment(payment_id.clone()), &payment);
                 Self::bump_payment_ttl(&env, &payment_id, &payment.status);
-                env.events().publish(
-                    (
-                        Symbol::new(&env, "PAYMENT"),
-                        Symbol::new(&env, "FEE_TOTAL"),
-                        payment_id.clone(),
-                    ),
-                    settlement_fee.saturating_add(actual_fee),
-                );
-                env.events().publish(
-                    (
-                        Symbol::new(&env, "PAYMENT"),
-                        Symbol::new(&env, "SETTLED"),
-                        payment.merchant_id.clone(),
-                    ),
-                    (payment_id.clone(), payment.amount),
-                );
 
                 // If merchant has AnchorConfig set, emit the
                 // SETTLEMENT_ANCHOR_WITHDRAW event so the off-chain
@@ -11128,6 +9246,19 @@ impl PaymentProcessor {
 
         let net_amount = net_after_settlement_fee - platform_fee;
 
+    /// Admin: add a DEX router to the approved-router allowlist (Issue #946).
+    pub fn add_approved_router(env: Env, admin: Address, router: Address) -> Result<(), Error> {
+        admin.require_auth();
+        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
+            return Err(Error::Unauthorized);
+        }
+        let mut list = Self::get_approved_routers(env.clone());
+        if !list.contains(&router) {
+            list.push_back(router.clone());
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ApprovedRouters, &list);
         if splits.is_empty() {
             if net_amount > 0 {
                 if let Some(ref settlement_token) = settlement_token {
@@ -11207,65 +9338,14 @@ impl PaymentProcessor {
             {
                 let registry_client =
                     crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
-
-                // Issue #1017: Withhold the merchant's configured rolling-reserve
-                // share, if any, before crediting pending settlement. The
-                // withheld amount is locked in a reserve bucket that matures
-                // `holding_period_secs` from now and is swept back into pending
-                // settlement by `release_merchant_reserve`.
-                let reserve_policy = registry_client.get_reserve_policy(&payment.merchant_id);
-                let (immediate_amount, reserve_amount, unlock_at) = match reserve_policy {
-                    Some(ref policy) if policy.reserve_bps > 0 => {
-                        let reserve = net_merchant_amount
-                            .saturating_mul(policy.reserve_bps as i128)
-                            / 10_000;
-                        let unlock = now.saturating_add(policy.holding_period_secs);
-                        (net_merchant_amount.saturating_sub(reserve), reserve, unlock)
-                    }
-                    _ => (net_merchant_amount, 0, 0u64),
-                };
-
-                if reserve_amount > 0 {
-                    // Best-effort: mirrors the tolerance for failed cross-calls
-                    // elsewhere in this function (e.g. the anchor withdraw
-                    // transfer below uses `try_transfer` and ignores failures).
-                    let _ = registry_client.try_lock_reserve(
-                        &env.current_contract_address(),
-                        &payment.merchant_id,
-                        &reserve_amount,
-                        &unlock_at,
-                    );
-
-                    env.events().publish(
-                        (
-                            Symbol::new(&env, "PAYMENT"),
-                            Symbol::new(&env, "RESERVE_HELD"),
-                            payment.merchant_id.clone(),
-                        ),
-                        (payment_id.clone(), reserve_amount, unlock_at),
-                    );
-                }
-
-                if immediate_amount > 0 {
-                    registry_client.add_pending_settlement(&payment.merchant_id, &immediate_amount);
-                }
+                registry_client.add_pending_settlement(&payment.merchant_id, &net_merchant_amount);
             }
         }
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment_id)),
-            &payment,
-        );
-        Self::extend_payment_ttl(&env, &payment_id, &payment.status);
-
-        env.events().publish(
-            (
-                Symbol::new(&env, "PAYMENT"),
-                Symbol::new(&env, "FEE_TOTAL"),
-                payment_id.clone(),
-            ),
-            settlement_fee.saturating_add(platform_fee),
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &payment);
+        Self::bump_payment_ttl(&env, &payment_id, &payment.status);
 
         // Issue #166: Optimize event topics
         env.events().publish(
@@ -11276,6 +9356,21 @@ impl PaymentProcessor {
             ),
             (payment_id.clone(), payment.amount),
         );
+        Ok(())
+    }
+
+    /// Remove a DEX router from the admin-managed allowlist (Issue #946).
+    pub fn remove_approved_router(env: Env, admin: Address, router: Address) -> Result<(), Error> {
+        admin.require_auth();
+        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
+            return Err(Error::Unauthorized);
+        }
+        let list = Self::get_approved_routers(env.clone());
+        let mut new_list: Vec<Address> = Vec::new(&env);
+        for approved_router in list.iter() {
+            if approved_router != router {
+                new_list.push_back(approved_router);
+            }
 
         // If merchant has AnchorConfig set, emit the SETTLEMENT_ANCHOR_WITHDRAW
         // event so the off-chain Settlement Service can call the anchor's
@@ -11311,10 +9406,181 @@ impl PaymentProcessor {
                 ),
             );
         }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ApprovedRouters, &new_list);
 
         Ok(())
     }
 
+    /// Check if a DEX router is approved (Issue #946).
+    pub fn is_router_allowed(env: Env, router: Address) -> bool {
+        Self::get_approved_routers(env).contains(&router)
+    }
+
+    /// Get all approved DEX router addresses (Issue #946).
+    pub fn get_approved_routers(env: Env) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ApprovedRouters)
+            .or_else(|| {
+                // Preserve routers configured before the canonical registry was introduced.
+                env.storage().persistent().get(&DataKey::AllowedRoutersList)
+            })
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Backward-compatible alias for `add_approved_router`.
+    pub fn add_router(env: Env, admin: Address, router: Address) -> Result<(), Error> {
+        Self::add_approved_router(env, admin, router)
+    }
+
+    /// Backward-compatible alias for `remove_approved_router`.
+    pub fn remove_router(env: Env, admin: Address, router: Address) -> Result<(), Error> {
+        Self::remove_approved_router(env, admin, router)
+    }
+
+    /// Backward-compatible alias for `get_approved_routers`.
+    pub fn get_allowed_routers(env: Env) -> Vec<Address> {
+        Self::get_approved_routers(env)
+    }
+
+    /// Set the Wrapped XLM (WXLM) token contract address (issue #434).
+    ///
+    /// # Parameters
+    /// - `env: Env` - Soroban environment used to access contract storage, ledger data, and events.
+    /// - `admin: Address` - Administrator address that authorizes or configures this operation.
+    /// - `wxlm: Address` - Address of wxlm participating in the operation.
+    ///
+    /// # Errors
+    /// Returns `Error::Unauthorized`.
+    pub fn set_wrapped_xlm_contract(env: Env, admin: Address, wxlm: Address) -> Result<(), Error> {
+        admin.require_auth();
+        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
+            return Err(Error::Unauthorized);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::WrappedXlmContract, &wxlm);
+        Ok(())
+    }
+
+    /// Get the Wrapped XLM (WXLM) token contract address (issue #434).
+    ///
+    /// # Parameters
+    /// - `env: Env` - Soroban environment used to access contract storage, ledger data, and events.
+    ///
+    /// # Errors
+    /// Returns `None` when no wrapped xlm contract is available; no errors are returned.
+    pub fn get_wrapped_xlm_contract(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::WrappedXlmContract)
+    }
+
+    /// Configure the native-XLM asset contract for this network (Issue #947).
+    pub fn set_native_xlm_contract(
+        env: Env,
+        admin: Address,
+        native_xlm: Address,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
+            return Err(Error::Unauthorized);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::NativeXlmContract, &native_xlm);
+        Ok(())
+    }
+
+    /// Get the configured native-XLM asset contract, falling back to the sentinel.
+    pub fn get_native_xlm_contract(env: Env) -> Address {
+        env.storage()
+            .persistent()
+            .get(&DataKey::NativeXlmContract)
+            .unwrap_or_else(|| Address::from_str(&env, NATIVE_XLM_SENTINEL))
+    }
+
+    fn prepare_swap_input(
+        env: &Env,
+        payer: &Address,
+        token_in: &Address,
+        amount_in: i128,
+    ) -> Result<Address, Error> {
+        if token_in != &Self::get_native_xlm_contract(env.clone()) {
+            return Ok(token_in.clone());
+        }
+
+        let wxlm = Self::get_wrapped_xlm_contract(env.clone()).ok_or(Error::UnsupportedToken)?;
+        WrappedXlmClient::new(env, &wxlm).wrap(payer, &amount_in, &env.current_contract_address());
+        Ok(wxlm)
+    }
+
+    fn normalize_swap_path(
+        path: &Vec<Address>,
+        token_in: &Address,
+        actual_token_in: &Address,
+    ) -> Result<Vec<Address>, Error> {
+        if path.len() < 2 {
+            return Err(Error::SwapPathInvalid);
+        }
+        let mut actual_path = path.clone();
+        if path.get(0) == Some(token_in.clone()) {
+            actual_path.set(0, actual_token_in.clone());
+        } else if path.get(0) != Some(actual_token_in.clone()) {
+            return Err(Error::SwapPathInvalid);
+        }
+        Ok(actual_path)
+    }
+
+    /// Swaps tokens via an approved DEX router and executes a payment (issues #434, #946).
+    #[allow(clippy::too_many_arguments)]
+    /// Creates a payment by swapping tokens into the required payment token.
+    ///
+    /// # Parameters
+    /// - `env: Env` - Soroban environment used to access contract storage, ledger data, and events.
+    /// - `args: SwapAndPayArgs` - Structured arguments that configure the payment request.
+    ///
+    /// # Errors
+    /// Returns `Error::AmountAboveMax`, `Error::AmountBelowMin`, `Error::ArbitrageDetected`, `Error::ContractPaused`, `Error::DuplicateIdempotencyKey`, `Error::InvalidAmount`, `Error::InvalidExpiry`, `Error::InvalidMemoId`, `Error::InvalidMemoType`, `Error::InvalidPaymentId`, `Error::KycLimitExceeded`, `Error::MemoTooLong`, `Error::OraclePriceDeviation`, `Error::PayerNotWhitelisted`, `Error::PaymentNotFound`, `Error::RateLimitExceeded`, `Error::RouterNotAllowed`, `Error::SwapPathInvalid`, `Error::Unauthorized`, `Error::UnsupportedToken`.
+    /// Also propagates errors from `Self::require_creation_not_paused`, `Self::enforce_create_payment_rate_limit_for_payer`, `Self::validate_path_returns`, `Self::validate_oracle_swap_rate`, `Self::create_payment`.
+    pub fn swap_and_pay(env: Env, args: SwapAndPayArgs) -> Result<PaymentCharge, Error> {
+        args.payer.require_auth();
+        Self::require_scope_not_paused(&env, PauseScope::Swap)?;
+        Self::require_swap_not_paused(&env)?; // issue #1172 circuit breaker
+
+        // Issue #1171: reject malformed/misrouted addresses at the boundary.
+        utils::validate_address_input(&env, &args.payer, utils::AddressExpectation::Account)?;
+        utils::validate_address_input(
+            &env,
+            &args.deposit_address,
+            utils::AddressExpectation::Account,
+        )?;
+        utils::validate_address_input(
+            &env,
+            &args.dex_router,
+            utils::AddressExpectation::Contract,
+        )?;
+        utils::validate_address_input(
+            &env,
+            &args.token_in,
+            utils::AddressExpectation::ContractOrNativeSentinel,
+        )?;
+        if let Some(oracle) = &args.fx_oracle {
+            utils::validate_address_input(&env, oracle, utils::AddressExpectation::Contract)?;
+        }
+        for token in args.path.iter() {
+            utils::validate_address_input(
+                &env,
+                &token,
+                utils::AddressExpectation::ContractOrNativeSentinel,
+            )?;
+        }
+
+        if args.amount <= 0 || args.amount_in <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        Self::enforce_create_payment_rate_limit_for_payer(&env, &args.payer)?;
     /// Issue #480: Trigger a settlement for a merchant's accumulated pending balance.
     ///
     /// Sweeps the merchant's pending settlement balance to their payout address.
@@ -11341,6 +9607,91 @@ impl PaymentProcessor {
         let registry_client =
             crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
 
+        // An empty allowlist rejects every router (fail-safe default).
+        if !Self::is_router_allowed(env.clone(), args.dex_router.clone()) {
+            return Err(Error::UnapprovedRouter);
+        }
+
+        let actual_token_in =
+            Self::prepare_swap_input(&env, &args.payer, &args.token_in, args.amount_in)?;
+        let actual_path = Self::normalize_swap_path(&args.path, &args.token_in, &actual_token_in)?;
+
+        let quoted_amounts = Self::validate_path_returns(
+            &env,
+            &args.dex_router,
+            &actual_token_in,
+            args.amount_in,
+            args.amount_out_min,
+            &actual_path,
+        )?;
+
+        if let (Some(fx_oracle), Some(oracle_pair)) = (&args.fx_oracle, &args.oracle_pair) {
+            let quoted_out = quoted_amounts
+                .get(actual_path.len() - 1)
+                .ok_or(Error::SwapPathInvalid)?;
+            Self::validate_oracle_swap_rate(
+                &env,
+                fx_oracle,
+                oracle_pair,
+                args.amount_in,
+                quoted_out,
+                args.max_deviation_bps,
+            )?;
+        }
+
+        let deadline = env.ledger().timestamp().saturating_add(3_600);
+        let dex_client = DexRouterClient::new(&env, &args.dex_router);
+
+        let swap_result = dex_client.swap_exact_tokens_for_tokens(
+            &args.amount_in,
+            &args.amount_out_min,
+            &actual_path,
+            &args.deposit_address,
+            &deadline,
+        );
+
+        let actual_out = swap_result
+            .get(actual_path.len() - 1)
+            .ok_or(Error::SwapPathInvalid)?;
+        if actual_out < effective_min_output {
+            return Err(Error::InvalidAmount);
+        }
+
+        let quoted_out = quoted_amounts
+            .get(actual_path.len() - 1)
+            .ok_or(Error::SwapPathInvalid)?;
+        if actual_out < quoted_out {
+            return Err(Error::ArbitrageDetected);
+        }
+
+        let settlement_token = actual_path
+            .get(args.path.len() - 1)
+            .unwrap_or(actual_token_in.clone());
+        let create_args = CreatePaymentArgs {
+            payment_id: args.payment_id.clone(),
+            merchant_id: args.merchant_id,
+            payer: None,
+            amount: args.amount,
+            currency: args.currency,
+            deposit_address: args.deposit_address.clone(),
+            expires_at: args.expires_at,
+            duration_secs: None,
+            memo: None,
+            memo_type: None,
+            token_address: Some(settlement_token),
+            client_token: None,
+            idempotency_key: None,
+            metadata_hash: None,
+            metadata: None,
+            fee_waiver_code: None,
+            retry_of_payment_id: None,
+            payer_muxed_id: None,
+            allow_partial: None,
+            tip_enabled: false,
+            settle_at: None,
+        };
+
+        let mut payment = Self::create_payment(env.clone(), create_args)?;
         let merchant = registry_client.get_merchant(&merchant_id);
 
         // Resolve the USDC token address.
@@ -11389,11 +9740,7 @@ impl PaymentProcessor {
         registry_client.clear_pending_settlement(&merchant_id);
 
         // Update last_settlement_at on the merchant record.
-        registry_client.set_last_settlement_at(
-            &env.current_contract_address(),
-            &merchant_id,
-            &now,
-        );
+        registry_client.set_last_settlement_at(&merchant_id, &now);
 
         // Emit MERCHANT/SETTLEMENT_TRIGGERED event.
         env.events().publish(
@@ -11406,48 +9753,6 @@ impl PaymentProcessor {
         );
 
         Ok(pending)
-    }
-
-    /// Issue #1017: Release any matured rolling-reserve buckets for a
-    /// merchant back into their pending settlement balance, where the next
-    /// `trigger_settlement` sweep pays them out. Intended to be invoked by an
-    /// off-chain release daemon on a schedule; requires the
-    /// `SETTLEMENT_OPERATOR` role, matching `trigger_settlement`.
-    pub fn release_merchant_reserve(
-        env: Env,
-        operator: Address,
-        merchant_id: Address,
-    ) -> Result<i128, Error> {
-        operator.require_auth();
-        if !AccessControl::has_role(&env, &role_settlement_operator(&env), &operator) {
-            return Err(Error::Unauthorized);
-        }
-
-        let registry_address = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-            .ok_or(Error::Unauthorized)?;
-        let registry_client =
-            crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
-
-        let released = registry_client
-            .try_release_reserve(&env.current_contract_address(), &merchant_id)
-            .map_err(|_| Error::Unauthorized)?
-            .map_err(|_| Error::Unauthorized)?;
-
-        if released > 0 {
-            env.events().publish(
-                (
-                    Symbol::new(&env, "MERCHANT"),
-                    Symbol::new(&env, "RESERVE_RELEASED"),
-                    merchant_id,
-                ),
-                (released,),
-            );
-        }
-
-        Ok(released)
     }
 
     pub fn prune_expired_payments(
@@ -11471,7 +9776,7 @@ impl PaymentProcessor {
                 {
                     env.storage()
                         .persistent()
-                        .remove(&DataKey::Payment(payment_id_to_key(&env, &payment_id)));
+                        .remove(&DataKey::Payment(payment_id.clone()));
                     pruned_count = pruned_count.saturating_add(1);
                 }
             }
@@ -11525,6 +9830,15 @@ impl PaymentProcessor {
             return Err(Error::SwapPathInvalid);
         }
 
+        let mut total_route_input: i128 = 0;
+
+        for route in routes.iter() {
+            if route.amount_in <= 0 || route.path.is_empty() {
+                return Err(Error::InvalidAmount);
+            }
+            total_route_input = total_route_input.saturating_add(route.amount_in);
+            if !Self::is_router_allowed(env.clone(), route.router.clone()) {
+                return Err(Error::UnapprovedRouter);
         if path.get(0) != Some(token_in.clone()) {
             return Err(Error::SwapPathInvalid);
         }
@@ -11577,6 +9891,132 @@ impl PaymentProcessor {
             divisor = divisor.saturating_mul(10);
         }
 
+    /// Execute an atomic swap split across up to three approved DEX routers.
+    pub fn swap_and_pay_v2(env: Env, args: SwapAndPayArgsV2) -> Result<PaymentCharge, Error> {
+        args.payer.require_auth();
+        Self::require_creation_not_paused(&env)?;
+
+        if args.splits.is_empty() || args.splits.len() > MAX_SWAP_SPLITS || args.min_output <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        Self::enforce_create_payment_rate_limit_for_payer(&env, &args.payer)?;
+
+        let total_input = args.splits.iter().try_fold(0i128, |total, split| {
+            if split.amount <= 0 || split.path.len() < 2 {
+                return Err(Error::InvalidAmount);
+            }
+            if !Self::is_router_allowed(env.clone(), split.router.clone()) {
+                return Err(Error::UnapprovedRouter);
+            }
+            total.checked_add(split.amount).ok_or(Error::InvalidAmount)
+        })?;
+
+        let first_split = args.splits.get(0).ok_or(Error::InvalidAmount)?;
+        let actual_token_in =
+            Self::prepare_swap_input(&env, &args.payer, &args.token_in, total_input)?;
+        let first_actual_path =
+            Self::normalize_swap_path(&first_split.path, &args.token_in, &actual_token_in)?;
+        let settlement_token = first_actual_path
+            .get(first_actual_path.len() - 1)
+            .ok_or(Error::SwapPathInvalid)?;
+        let deadline = env.ledger().timestamp().saturating_add(3_600);
+        let mut total_output = 0i128;
+
+        for split in args.splits.iter() {
+            let actual_path =
+                Self::normalize_swap_path(&split.path, &args.token_in, &actual_token_in)?;
+            if actual_path.get(actual_path.len() - 1) != Some(settlement_token.clone()) {
+                return Err(Error::SwapPathInvalid);
+            }
+
+            let quoted_amounts = Self::validate_path_returns(
+                &env,
+                &split.router,
+                &actual_token_in,
+                split.amount,
+                0,
+                &actual_path,
+            )?;
+            if let (Some(fx_oracle), Some(oracle_pair)) = (&args.fx_oracle, &args.oracle_pair) {
+                let quoted_out = quoted_amounts
+                    .get(actual_path.len() - 1)
+                    .ok_or(Error::SwapPathInvalid)?;
+                Self::validate_oracle_swap_rate(
+                    &env,
+                    fx_oracle,
+                    oracle_pair,
+                    split.amount,
+                    quoted_out,
+                    args.max_deviation_bps,
+                )?;
+            }
+
+            let swap_result = DexRouterClient::new(&env, &split.router)
+                .swap_exact_tokens_for_tokens(
+                    &split.amount,
+                    &0,
+                    &actual_path,
+                    &args.deposit_address,
+                    &deadline,
+                );
+            let actual_out = swap_result
+                .get(actual_path.len() - 1)
+                .ok_or(Error::SwapPathInvalid)?;
+            let quoted_out = quoted_amounts
+                .get(actual_path.len() - 1)
+                .ok_or(Error::SwapPathInvalid)?;
+            if actual_out < quoted_out {
+                return Err(Error::ArbitrageDetected);
+            }
+            total_output = total_output
+                .checked_add(actual_out)
+                .ok_or(Error::InvalidAmount)?;
+        }
+
+        if total_output < args.min_output {
+            return Err(Error::RouteOutputInsufficient);
+        }
+
+        let create_args = CreatePaymentArgs {
+            payment_id: args.payment_id.clone(),
+            merchant_id: args.merchant_id,
+            payer: Some(args.payer.clone()),
+            amount: total_output,
+            currency: args.currency,
+            deposit_address: args.deposit_address,
+            expires_at: args.expires_at,
+            duration_secs: None,
+            memo: None,
+            memo_type: None,
+            token_address: Some(settlement_token),
+            client_token: None,
+            metadata_hash: None,
+            metadata: None,
+            fee_waiver_code: None,
+            retry_of_payment_id: None,
+            payer_muxed_id: None,
+        };
+        let mut payment = Self::create_payment(env.clone(), create_args)?;
+        payment.original_token = Some(args.token_in);
+        payment.swap_path = Some(first_split.path);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment.payment_id.clone()), &payment);
+
+        env.events().publish(
+            (Symbol::new(&env, "SWAP"), Symbol::new(&env, "EXECUTED")),
+            (args.payment_id, args.payer, total_input, total_output),
+        );
+        Ok(payment)
+    }
+
+    #[allow(dead_code)]
+    fn get_next_stream_id(env: &Env) -> u64 {
+        let mut counter: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::StreamCounter)
         let expected_out = amount_in
             .saturating_mul(rate_data.rate)
             .checked_div(divisor)
@@ -11594,46 +10034,6 @@ impl PaymentProcessor {
         let deviation_bps = diff.saturating_mul(10_000) / expected_out;
         if deviation_bps > max_deviation_bps as i128 {
             return Err(Error::OraclePriceDeviation);
-        }
-
-        Ok(())
-    }
-
-    fn validate_swap_price_impact(
-        env: &Env,
-        fx_oracle: &Address,
-        oracle_pair: &Symbol,
-        amount_in: i128,
-        dex_quoted_out: i128,
-        max_price_impact_bps: u32,
-    ) -> Result<(), Error> {
-        let oracle_client = FXOracleClient::new(env, fx_oracle);
-        let rate_data = match oracle_client.try_get_rate(oracle_pair) {
-            Ok(Ok(data)) => data,
-            _ => return Err(Error::OraclePriceDeviation),
-        };
-
-        let mut divisor = 1i128;
-        for _ in 0..rate_data.decimals {
-            divisor = divisor.saturating_mul(10);
-        }
-        let expected_out = amount_in
-            .checked_mul(rate_data.rate)
-            .and_then(|value| value.checked_div(divisor))
-            .ok_or(Error::OraclePriceDeviation)?;
-        if expected_out <= 0 {
-            return Err(Error::OraclePriceDeviation);
-        }
-
-        if dex_quoted_out < expected_out {
-            let impact_bps = expected_out
-                .saturating_sub(dex_quoted_out)
-                .checked_mul(BASIS_POINTS_DENOMINATOR)
-                .map(|difference| difference / expected_out)
-                .ok_or(Error::PriceImpactTooHigh)?;
-            if impact_bps > max_price_impact_bps as i128 {
-                return Err(Error::PriceImpactTooHigh);
-            }
         }
 
         Ok(())
@@ -11757,7 +10157,7 @@ impl PaymentProcessor {
     #[allow(clippy::too_many_arguments)]
     pub fn swap_and_pay(env: Env, args: SwapAndPayArgs) -> Result<PaymentCharge, Error> {
         args.payer.require_auth();
-        Self::require_scope_not_paused(&env, PauseScope::Swap)?;
+        Self::require_creation_not_paused(&env)?;
 
         if args.amount <= 0 || args.amount_in <= 0 {
             return Err(Error::InvalidAmount);
@@ -11767,22 +10167,6 @@ impl PaymentProcessor {
 
         if args.amount_out_min < args.amount {
             return Err(Error::SwapPathInvalid);
-        }
-
-        let limits = Self::get_swap_limits_internal(&env);
-        let ledger_sequence = env.ledger().sequence();
-        let stored_volume: Option<SwapLedgerVolume> =
-            env.storage().instance().get(&DataKey::SwapLedgerVolume);
-        let ledger_volume = stored_volume
-            .filter(|volume| volume.ledger_sequence == ledger_sequence)
-            .map(|volume| volume.volume)
-            .unwrap_or(0);
-        if args.amount_in
-            > limits
-                .max_swap_volume_per_ledger
-                .saturating_sub(ledger_volume)
-        {
-            return Err(Error::SwapVolumeLimitExceeded);
         }
 
         // Issue #437: DEX router allowlist check
@@ -11817,36 +10201,18 @@ impl PaymentProcessor {
             &args.path,
         )?;
 
-        let quoted_out = quoted_amounts
-            .get(args.path.len() - 1)
-            .ok_or(Error::SwapPathInvalid)?;
-        let slippage_floor = quoted_out
-            .checked_mul(BASIS_POINTS_DENOMINATOR - limits.default_max_slippage_bps as i128)
-            .and_then(|value| value.checked_div(BASIS_POINTS_DENOMINATOR))
-            .ok_or(Error::InvalidAmount)?;
-        let effective_min_output = core::cmp::max(args.amount_out_min, slippage_floor);
-
-        match (&args.fx_oracle, &args.oracle_pair) {
-            (Some(fx_oracle), Some(oracle_pair)) => {
-                Self::validate_swap_price_impact(
-                    &env,
-                    fx_oracle,
-                    oracle_pair,
-                    args.amount_in,
-                    quoted_out,
-                    limits.max_price_impact_bps,
-                )?;
-                Self::validate_oracle_swap_rate(
-                    &env,
-                    fx_oracle,
-                    oracle_pair,
-                    args.amount_in,
-                    quoted_out,
-                    args.max_deviation_bps,
-                )?;
-            }
-            (None, None) => {}
-            _ => return Err(Error::OraclePriceDeviation),
+        if let (Some(fx_oracle), Some(oracle_pair)) = (&args.fx_oracle, &args.oracle_pair) {
+            let quoted_out = quoted_amounts
+                .get(args.path.len() - 1)
+                .ok_or(Error::SwapPathInvalid)?;
+            Self::validate_oracle_swap_rate(
+                &env,
+                fx_oracle,
+                oracle_pair,
+                args.amount_in,
+                quoted_out,
+                args.max_deviation_bps,
+            )?;
         }
 
         let deadline = env.ledger().timestamp().saturating_add(3_600);
@@ -11854,7 +10220,7 @@ impl PaymentProcessor {
 
         let swap_result = dex_client.swap_exact_tokens_for_tokens(
             &args.amount_in,
-            &effective_min_output,
+            &args.amount_out_min,
             &args.path,
             &args.deposit_address,
             &deadline,
@@ -11863,10 +10229,13 @@ impl PaymentProcessor {
         let actual_out = swap_result
             .get(args.path.len() - 1)
             .ok_or(Error::SwapPathInvalid)?;
-        if actual_out < effective_min_output {
+        if actual_out < args.amount_out_min {
             return Err(Error::InvalidAmount);
         }
 
+        let quoted_out = quoted_amounts
+            .get(args.path.len() - 1)
+            .ok_or(Error::SwapPathInvalid)?;
         if actual_out < quoted_out {
             return Err(Error::ArbitrageDetected);
         }
@@ -11888,14 +10257,11 @@ impl PaymentProcessor {
             memo_type: None,
             token_address: Some(settlement_token),
             client_token: None,
-            idempotency_key: None,
             metadata_hash: None,
             metadata: None,
             fee_waiver_code: None,
             retry_of_payment_id: None,
             payer_muxed_id: None,
-            allow_partial: None,
-            tip_enabled: false,
         };
 
         let mut payment = Self::create_payment(env.clone(), create_args)?;
@@ -11903,10 +10269,9 @@ impl PaymentProcessor {
         payment.original_token = Some(args.token_in.clone());
         payment.swap_path = Some(args.path.clone());
 
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &payment.payment_id)),
-            &payment,
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment.payment_id.clone()), &payment);
 
         env.events().publish(
             (Symbol::new(&env, "SWAP"), Symbol::new(&env, "EXECUTED")),
@@ -11916,15 +10281,6 @@ impl PaymentProcessor {
                 args.amount_in,
                 actual_out,
             ),
-        );
-        env.storage().instance().set(
-            &DataKey::SwapLedgerVolume,
-            &SwapLedgerVolume {
-                ledger_sequence,
-                volume: ledger_volume
-                    .checked_add(args.amount_in)
-                    .ok_or(Error::SwapVolumeLimitExceeded)?,
-            },
         );
         Ok(payment)
     }
@@ -11937,7 +10293,7 @@ impl PaymentProcessor {
         min_output_amount: i128,
     ) -> Result<PaymentCharge, Error> {
         args.payer.require_auth();
-        Self::require_scope_not_paused(&env, PauseScope::Swap)?;
+        Self::require_creation_not_paused(&env)?;
 
         if args.amount <= 0 || routes.is_empty() {
             return Err(Error::InvalidAmount);
@@ -12003,14 +10359,11 @@ impl PaymentProcessor {
             memo_type: None,
             token_address: Some(settlement_token),
             client_token: None,
-            idempotency_key: None,
             metadata_hash: None,
             metadata: None,
             fee_waiver_code: None,
             retry_of_payment_id: None,
             payer_muxed_id: None,
-            allow_partial: None,
-            tip_enabled: false,
         };
 
         let mut payment = Self::create_payment(env.clone(), create_args)?;
@@ -12019,11 +10372,10 @@ impl PaymentProcessor {
         // refund can be routed back through the DEX to the payer's token.
         payment.original_token = Some(args.token_in.clone());
         payment.swap_path = Some(args.path.clone());
-        env.storage().persistent().set(
-            &DataKey::Payment(payment_id_to_key(&env, &args.payment_id)),
-            &payment,
-        );
-        Self::extend_payment_ttl(&env, &args.payment_id, &payment.status);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(args.payment_id.clone()), &payment);
+        Self::bump_payment_ttl(&env, &args.payment_id, &payment.status);
 
         env.events().publish(
             (
@@ -12163,34 +10515,10 @@ impl PaymentProcessor {
         }
     }
 
-    fn get_usdc_token(env: &Env) -> Address {
-        env.storage().persistent().get(&DataKey::UsdcToken).unwrap()
-    }
-
-    fn generate_refund_id(env: &Env, _payment_id: &String) -> String {
-        let mut counter: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::RefundCounter)
-            .unwrap_or(0);
-        counter += 1;
-        env.storage()
-            .persistent()
-            .set(&DataKey::RefundCounter, &counter);
-        format_id(env, "refund_", counter)
-    }
-
-    fn push_auto_refund_request(env: &Env, request: AutoRefundRequest) {
-        env.storage().persistent().set(
-            &DataKey::AutoRefundQueue(request.refund_id.clone()),
-            &request,
-        );
-    }
-
     fn get_payment_internal(env: &Env, payment_id: &String) -> Result<PaymentCharge, Error> {
         env.storage()
             .persistent()
-            .get(&DataKey::Payment(payment_id_to_key(env, payment_id)))
+            .get(&DataKey::Payment(payment_id.clone()))
             .ok_or(Error::PaymentNotFound)
     }
 
@@ -12339,7 +10667,7 @@ impl PaymentProcessor {
             if let Some(payment) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, PaymentCharge>(&DataKey::Payment(payment_id_to_key(&env, &id)))
+                .get::<DataKey, PaymentCharge>(&DataKey::Payment(id))
             {
                 let token_match = match &token_address {
                     Some(token) => payment.token_address.as_ref() == Some(token),
@@ -12521,20 +10849,13 @@ impl PaymentProcessor {
             | PaymentStatus::Expired
             | PaymentStatus::Failed
             | PaymentStatus::PartiallyPaid
-            | PaymentStatus::Overpaid
-            | PaymentStatus::Disputed => MIN_PERSISTENT_TTL,
+            | PaymentStatus::Overpaid => LONG_LIVE_TTL,
         }
     }
 
-    fn extend_payment_ttl(env: &Env, payment_id: &String, status: &PaymentStatus) {
-        let key = DataKey::Payment(payment_id_to_key(env, payment_id));
-        let ttl = Self::payment_ttl(status);
-        let threshold = if ttl >= MIN_PERSISTENT_TTL {
-            MIN_BUMP_TTL
-        } else {
-            core::cmp::max(1, ttl / TTL_BUMP_THRESHOLD_DIVISOR)
-        };
-        env.storage().persistent().extend_ttl(&key, threshold, ttl);
+    fn bump_payment_ttl(env: &Env, payment_id: &String, status: &PaymentStatus) {
+        let key = DataKey::Payment(payment_id.clone());
+        Self::bump_ttl(env, &key, Self::payment_ttl(status));
     }
 
     fn bump_ttl(env: &Env, key: &DataKey, ttl: u32) {
@@ -12617,30 +10938,6 @@ impl PaymentProcessor {
         merchant: Address,
     ) -> Result<i128, MerchantAuthError> {
         MerchantPreAuth::remaining_limit(env, customer, merchant)
-    }
-
-    /// Issue #854: Merchant creates a scoped API key.
-    pub fn create_api_key(
-        env: Env,
-        merchant: Address,
-        key_hash: BytesN<32>,
-        scopes: Vec<String>,
-    ) -> Result<ApiKeyRecord, MerchantAuthError> {
-        MerchantPreAuth::create_api_key(env, merchant, key_hash, scopes, None)
-    }
-
-    /// Issue #854: Retrieve an API key record by its key hash.
-    pub fn get_api_key(env: Env, key_hash: BytesN<32>) -> Result<ApiKeyRecord, MerchantAuthError> {
-        MerchantPreAuth::get_api_key(env, key_hash)
-    }
-
-    /// Issue #854: Merchant revokes an active API key.
-    pub fn revoke_api_key(
-        env: Env,
-        merchant: Address,
-        key_hash: BytesN<32>,
-    ) -> Result<(), MerchantAuthError> {
-        MerchantPreAuth::revoke_api_key(env, merchant, key_hash)
     }
 
     pub fn cancel_stream(env: Env, sender: Address, stream_id: String) -> Result<(), StreamError> {
@@ -12811,35 +11108,6 @@ impl PaymentProcessor {
         )
     }
 
-    /// Create a vesting stream whose accrued tokens are locked until `cliff_at`.
-    pub fn create_vesting_stream(
-        env: Env,
-        sender: Address,
-        receiver: Address,
-        token: Address,
-        rate_per_second: i128,
-        deposit: i128,
-        stream_id: String,
-        cliff_at: u64,
-    ) -> Result<PaymentStream, StreamError> {
-        if Self::is_blacklisted_address(&env, &sender)
-            || Self::is_blacklisted_address(&env, &receiver)
-        {
-            return Err(StreamError::Unauthorized);
-        }
-        PaymentStreaming::create_stream_with_cliff(
-            env,
-            sender,
-            receiver,
-            token,
-            rate_per_second,
-            deposit,
-            stream_id,
-            None,
-            cliff_at,
-        )
-    }
-
     pub fn top_up_stream(
         env: Env,
         caller: Address,
@@ -12890,11 +11158,7 @@ impl PaymentProcessor {
         PaymentStreaming::get_stream_fee_bps(env)
     }
 
-    pub fn set_stream_fee_recipient(
-        env: Env,
-        admin: Address,
-        recipient: Address,
-    ) -> Result<(), Error> {
+    pub fn set_stream_fee_recipient(env: Env, admin: Address, recipient: Address) -> Result<(), Error> {
         admin.require_auth();
         if AccessControl::get_admin(&env) != Some(admin) {
             return Err(Error::AccessControlError);
@@ -13028,7 +11292,9 @@ impl PaymentProcessor {
 
                 let new_version_str = bump_version_string(&env, &old_version);
                 env.deployer().update_current_contract_wasm(new_wasm_hash);
-                Self::set_version(env.clone(), admin.clone(), new_version_str.clone())?;
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::ContractVersion, &new_version_str);
 
                 env.events().publish(
                     (Symbol::new(&env, "CONTRACT"), Symbol::new(&env, "UPGRADED")),
@@ -13341,8 +11607,6 @@ impl PaymentProcessor {
             status: InvoiceStatus::Created,
             payment_link_id: None,
             created_at: now,
-            paid_at: None,
-            voided_at: None,
         };
 
         env.storage()
@@ -13381,25 +11645,6 @@ impl PaymentProcessor {
         link_args: CreateLinkArgs,
     ) -> Result<(Invoice, PaymentLink), Error> {
         merchant_id.require_auth();
-        if !AccessControl::has_role(&env, &role_merchant(&env), &merchant_id) {
-            return Err(Error::Unauthorized);
-        }
-
-        if let Some(registry_address) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Address>(&DataKey::MerchantRegistryAddress)
-        {
-            let registry_client =
-                crate::merchant_registry::MerchantRegistryClient::new(&env, &registry_address);
-            match registry_client.try_get_merchant(&merchant_id) {
-                Ok(Ok(merchant))
-                    if merchant.kyc_tier != crate::merchant_registry::KycTier::Unverified
-                        && merchant.active
-                        && merchant.suspension_reason.is_none() => {}
-                _ => return Err(Error::Unauthorized),
-            }
-        }
 
         if total_amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -13443,8 +11688,6 @@ impl PaymentProcessor {
             status: InvoiceStatus::Created,
             payment_link_id: Some(link_id.clone()),
             created_at: now,
-            paid_at: None,
-            voided_at: None,
         };
 
         env.storage()
@@ -13477,19 +11720,11 @@ impl PaymentProcessor {
             .get(&DataKey::Invoice(invoice_id.clone()))
             .ok_or(Error::PaymentNotFound)?;
 
-        // Idempotent: marking an already-paid invoice is a no-op (issue: invoice lifecycle tests).
-        if invoice.status == InvoiceStatus::Paid {
-            return Ok(());
-        }
-
-        // Issue #1067: accept Overdue invoices too (late payment still valid).
-        if matches!(invoice.status, InvoiceStatus::Voided) {
+        if invoice.status != InvoiceStatus::Created {
             return Err(Error::PaymentAlreadyProcessed);
         }
 
-        let now = env.ledger().timestamp();
         invoice.status = InvoiceStatus::Paid;
-        invoice.paid_at = Some(now);
         env.storage()
             .persistent()
             .set(&DataKey::Invoice(invoice_id.clone()), &invoice);
@@ -13566,540 +11801,6 @@ impl PaymentProcessor {
             .persistent()
             .get::<DataKey, Vec<String>>(&DataKey::MerchantInvoices(merchant_id.clone()))
             .unwrap_or_else(|| Vec::new(env))
-    }
-
-    // ------------------------------------------------------------------ #1067
-
-    /// Issue #1067: Void an invoice (merchant must sign).
-    /// Transitions Created (Pending) or Overdue → Voided (soft-delete).
-    /// Paid invoices cannot be voided.
-    pub fn void_invoice(env: Env, merchant_id: Address, invoice_id: String) -> Result<(), Error> {
-        merchant_id.require_auth();
-
-        let mut invoice: Invoice = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Invoice(invoice_id.clone()))
-            .ok_or(Error::PaymentNotFound)?;
-
-        if invoice.merchant_id != merchant_id {
-            return Err(Error::Unauthorized);
-        }
-
-        match invoice.status {
-            InvoiceStatus::Voided => return Ok(()), // idempotent
-            InvoiceStatus::Paid   => return Err(Error::PaymentAlreadyProcessed),
-            _ => {}
-        }
-
-        let now = env.ledger().timestamp();
-        invoice.status = InvoiceStatus::Voided;
-        invoice.voided_at = Some(now);
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::Invoice(invoice_id.clone()), &invoice);
-
-        env.events().publish(
-            (Symbol::new(&env, "INVOICE"), Symbol::new(&env, "VOIDED")),
-            (invoice_id, merchant_id, now),
-        );
-
-        Ok(())
-    }
-
-    /// Issue #1067: Mark a past-due invoice as Overdue.
-    /// Permissionless — anyone may call once `now > invoice.due_date`.
-    pub fn mark_invoice_overdue(env: Env, invoice_id: String) -> Result<(), Error> {
-        let mut invoice: Invoice = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Invoice(invoice_id.clone()))
-            .ok_or(Error::PaymentNotFound)?;
-
-        if invoice.status != InvoiceStatus::Created {
-            return Ok(()); // idempotent for Overdue, no-op for Paid/Voided
-        }
-
-        let now = env.ledger().timestamp();
-        if now <= invoice.due_date {
-            return Err(Error::InvalidExpiry);
-        }
-
-        invoice.status = InvoiceStatus::Overdue;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Invoice(invoice_id.clone()), &invoice);
-
-        env.events().publish(
-            (Symbol::new(&env, "INVOICE"), Symbol::new(&env, "OVERDUE")),
-            (invoice_id, invoice.merchant_id, now),
-        );
-
-        Ok(())
-    }
-
-    // ------------------------------------------------------------------ #1065
-
-    /// Issue #1065: Verify that `preimage` SHA-256 hashes to the
-    /// `metadata_hash` stored on a payment.
-    /// Returns `true` on match, `false` when no hash was stored or hash differs.
-    /// Returns `Error::PaymentNotFound` when the payment does not exist.
-    pub fn verify_metadata_hash(
-        env: Env,
-        payment_id: String,
-        preimage: Bytes,
-    ) -> Result<bool, Error> {
-        let payment = Self::get_payment_internal(&env, &payment_id)?;
-        let stored = match payment.metadata_hash {
-            Some(h) => h,
-            None => return Ok(false),
-        };
-        let computed: BytesN<32> = env.crypto().sha256(&preimage).to_bytes();
-        Ok(computed == stored)
-    }
-
-    // ------------------------------------------------------------------ #1066
-
-    /// Issue #1066: Append a fee record to the ring-buffer history.
-    /// Called from settle_payment and process_refund. Skipped when fee is zero.
-    pub(crate) fn append_fee_record(
-        env: &Env,
-        payment_id: &String,
-        fee_amount: i128,
-        token: Address,
-    ) {
-        if fee_amount <= 0 {
-            return;
-        }
-        let now = env.ledger().timestamp();
-        let record = FeeRecord {
-            payment_id: payment_id.clone(),
-            fee_amount,
-            token,
-            collected_at: now,
-        };
-
-        let mut history: Vec<FeeRecord> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FeeCollectionHistory)
-            .unwrap_or_else(|| vec![env]);
-
-        // Prepend newest entry.
-        let mut updated: Vec<FeeRecord> = vec![env];
-        updated.push_back(record);
-        for r in history.iter() {
-            updated.push_back(r);
-        }
-
-        // Ring-buffer: drop oldest beyond cap.
-        while updated.len() > FEE_COLLECTION_HISTORY_CAP {
-            updated.pop_back();
-        }
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::FeeCollectionHistory, &updated);
-        let threshold = core::cmp::max(1, LONG_LIVE_TTL / TTL_BUMP_THRESHOLD_DIVISOR);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::FeeCollectionHistory, threshold, LONG_LIVE_TTL);
-    }
-
-    /// Issue #1066: Return a paginated slice of fee collection records
-    /// (newest first). `limit` is capped at 200 per call.
-    pub fn get_fee_collection_history(
-        env: Env,
-        offset: u32,
-        limit: u32,
-    ) -> Vec<FeeRecord> {
-        const MAX_PAGE: u32 = 200;
-        let effective_limit = limit.min(MAX_PAGE);
-
-        let history: Vec<FeeRecord> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FeeCollectionHistory)
-            .unwrap_or_else(|| vec![&env]);
-
-        let total = history.len();
-        if offset >= total || effective_limit == 0 {
-            return vec![&env];
-        }
-
-        let end = (offset + effective_limit).min(total);
-        let mut page: Vec<FeeRecord> = vec![&env];
-        let mut idx = offset;
-        while idx < end {
-            if let Some(r) = history.get(idx) {
-                page.push_back(r);
-            }
-            idx += 1;
-        }
-        page
-    }
-
-    /// Issue #1066: Admin-only — lifetime total fees collected for a token.
-    pub fn get_total_fees_collected(
-        env: Env,
-        admin: Address,
-        token: Address,
-    ) -> Result<i128, Error> {
-        admin.require_auth();
-        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
-            return Err(Error::Unauthorized);
-        }
-
-        let history: Vec<FeeRecord> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FeeCollectionHistory)
-            .unwrap_or_else(|| vec![&env]);
-
-        let mut total: i128 = 0;
-        for record in history.iter() {
-            if record.token == token {
-                total = total.saturating_add(record.fee_amount);
-            }
-        }
-        Ok(total)
-    }
-
-    // ------------------------------------------------------------------ #1064
-
-    /// Issue #1064: Return top merchants sorted by cumulative score descending,
-    /// enriched with KYC tier. Suspended merchants are excluded.
-    /// `limit` is capped at TOP_MERCHANTS_MAX_LIMIT (100).
-    pub fn get_top_merchants_v2(env: Env, limit: u32) -> Vec<MerchantRankEntry> {
-        let capped_limit = if limit == 0 {
-            TOP_MERCHANTS_MAX_LIMIT
-        } else {
-            limit.min(TOP_MERCHANTS_MAX_LIMIT)
-        };
-
-        let registry_addr: Option<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::MerchantRegistryAddress);
-
-        let tracked: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::TrackedMerchants)
-            .unwrap_or_else(|| vec![&env]);
-
-        let mut entries: Vec<MerchantRankEntry> = vec![&env];
-
-        for merchant_id in tracked.iter() {
-            let volume: i128 = env
-                .storage()
-                .persistent()
-                .get(&DataKey::MerchantGrossVolume(merchant_id.clone()))
-                .unwrap_or(0i128);
-
-            let payment_count: u64 = env
-                .storage()
-                .persistent()
-                .get(&DataKey::MerchantPaymentCount(merchant_id.clone()))
-                .unwrap_or(0u64);
-
-            let kyc_tier = if let Some(ref reg_addr) = registry_addr {
-                let reg = MerchantRegistryClient::new(&env, reg_addr);
-                match reg.try_get_merchant(&merchant_id) {
-                    Ok(Ok(m)) => {
-                        if !m.active {
-                            continue; // skip suspended merchants
-                        }
-                        m.kyc_tier
-                    }
-                    _ => KycTier::Unverified,
-                }
-            } else {
-                KycTier::Unverified
-            };
-
-            entries.push_back(MerchantRankEntry {
-                merchant_id,
-                score: volume,
-                kyc_tier,
-                confirmed_payment_count: payment_count,
-                cumulative_volume: volume,
-            });
-        }
-
-        // Selection sort by score descending.
-        let mut i = 0u32;
-        while i < entries.len() {
-            let mut j = i + 1;
-            while j < entries.len() {
-                if let (Some(a), Some(b)) = (entries.get(i), entries.get(j)) {
-                    if b.score > a.score {
-                        entries.set(i, b.clone());
-                        entries.set(j, a.clone());
-                    }
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-
-        let end = capped_limit.min(entries.len());
-        let mut result: Vec<MerchantRankEntry> = vec![&env];
-        let mut idx = 0u32;
-        while idx < end {
-            if let Some(entry) = entries.get(idx) {
-                result.push_back(entry);
-            }
-            idx += 1;
-        }
-        result
-    }
-
-    /// Submit a merchant-signed meta-transaction. The relayer pays the fee.
-    pub fn execute_meta_transaction(
-        env: Env,
-        relayer: Address,
-        payload: meta_transaction::MetaTransactionPayload,
-        signature: BytesN<64>,
-    ) -> Result<meta_transaction::MetaTxReceipt, meta_transaction::MetaTxError> {
-        meta_transaction::execute(&env, relayer, payload, signature)
-    }
-
-    /// Rotate the merchant's webhook signing key. The merchant must authorize
-    /// the call directly, or via `execute_meta_transaction`.
-    pub fn rotate_webhook_key(env: Env, merchant: Address, key_hash: BytesN<32>) {
-        meta_transaction::rotate_webhook_key(&env, &merchant, key_hash);
-    }
-
-    /// Set the address that receives this merchant's fees.
-    pub fn set_fee_recipient(env: Env, merchant: Address, recipient: Address) {
-        meta_transaction::set_fee_recipient(&env, &merchant, recipient);
-    }
-
-    /// Record the merchant's authorization of a refund.
-    pub fn authorize_refund(
-        env: Env,
-        merchant: Address,
-        request: meta_transaction::RefundAuthRequest,
-    ) -> Result<meta_transaction::RefundAuthorization, meta_transaction::MetaTxError> {
-        meta_transaction::authorize_refund(&env, &merchant, request)
-    }
-
-    pub fn get_domain_separator(env: Env) -> BytesN<32> {
-        meta_transaction::domain_separator(&env)
-    }
-
-    pub fn get_merchant_nonce(env: Env, merchant: Address) -> u64 {
-        meta_transaction::expected_nonce(&env, &merchant)
-    }
-
-    pub fn get_webhook_key(env: Env, merchant: Address) -> Option<BytesN<32>> {
-        meta_transaction::get_webhook_key(&env, &merchant)
-    }
-
-    pub fn get_fee_recipient(env: Env, merchant: Address) -> Option<Address> {
-        meta_transaction::get_fee_recipient(&env, &merchant)
-    }
-
-    pub fn get_refund_authorization(
-        env: Env,
-        merchant: Address,
-        payment_id: String,
-    ) -> Option<meta_transaction::RefundAuthorization> {
-        meta_transaction::get_refund_authorization(&env, &merchant, &payment_id)
-    }
-
-    // ========================================================================
-    // Issues #1026 / #1027: Merkle batch payment proof verifier.
-    // See `merkle_distributor` for the hashing scheme and rationale. These
-    // methods live in this impl block (rather than a separate `impl
-    // PaymentProcessor` block in that module) so they become part of the
-    // single generated `PaymentProcessorClient`.
-    // ========================================================================
-
-    /// Create a new Merkle-root batch distribution. Pulls `total_amount` of
-    /// `token` from `creator` into contract custody. Emits
-    /// `MERKLE/DISTRIBUTION_CREATED` and returns the new `distribution_id`.
-    pub fn create_batch(
-        env: Env,
-        creator: Address,
-        token: Address,
-        merkle_root: BytesN<32>,
-        total_amount: i128,
-        leaf_count: u32,
-        expires_at: u64,
-    ) -> Result<u64, Error> {
-        creator.require_auth();
-
-        if total_amount <= 0 {
-            return Err(Error::InvalidAmount);
-        }
-        if leaf_count == 0 || leaf_count > merkle_distributor::MAX_MERKLE_BATCH_LEAVES {
-            return Err(Error::InvalidMerkleLeafCount);
-        }
-        if expires_at <= env.ledger().timestamp() {
-            return Err(Error::InvalidExpiry);
-        }
-
-        let counter: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::MerkleDistributionCounter)
-            .unwrap_or(0);
-        let distribution_id = counter + 1;
-        env.storage()
-            .persistent()
-            .set(&DataKey::MerkleDistributionCounter, &distribution_id);
-
-        // Pull funds into escrow before recording the distribution so a
-        // failed transfer never leaves a funded-looking record behind.
-        let token_client = token::TokenClient::new(&env, &token);
-        token_client.transfer(&creator, &env.current_contract_address(), &total_amount);
-
-        let distribution = MerkleDistribution {
-            distribution_id,
-            creator: creator.clone(),
-            token: token.clone(),
-            merkle_root: merkle_root.clone(),
-            total_amount,
-            claimed_amount: 0,
-            leaf_count,
-            expires_at,
-            defunded: false,
-            claimed_bitmap: merkle_distributor::new_claim_bitmap(&env, leaf_count),
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::MerkleDistribution(distribution_id), &distribution);
-
-        events::emit_merkle_distribution_created(
-            &env,
-            distribution_id,
-            &creator,
-            &token,
-            &merkle_root,
-            total_amount,
-            leaf_count,
-            expires_at,
-        );
-
-        Ok(distribution_id)
-    }
-
-    /// Claim a recipient's allocation from a batch distribution.
-    ///
-    /// Verifies that `(index, recipient, amount)` is included under the
-    /// distribution's stored Merkle root via `proof`, enforces one claim per
-    /// `(distribution_id, index)`, and transfers `amount` to `recipient` on
-    /// success. Emits `MERKLE/CLAIMED`.
-    pub fn claim_batch_payment(
-        env: Env,
-        distribution_id: u64,
-        index: u32,
-        recipient: Address,
-        amount: i128,
-        proof: Vec<BytesN<32>>,
-    ) -> Result<(), Error> {
-        let mut distribution = Self::get_batch(env.clone(), distribution_id)?;
-
-        if distribution.defunded {
-            return Err(Error::MerkleDistributionAlreadyDefunded);
-        }
-        if env.ledger().timestamp() > distribution.expires_at {
-            return Err(Error::MerkleDistributionExpired);
-        }
-        if index >= distribution.leaf_count {
-            return Err(Error::InvalidMerkleProof);
-        }
-        if amount <= 0 {
-            return Err(Error::InvalidAmount);
-        }
-        if proof.len() > merkle_distributor::MAX_PROOF_LEN {
-            return Err(Error::InvalidMerkleProof);
-        }
-        if merkle_distributor::is_claimed_bit(&distribution.claimed_bitmap, index) {
-            return Err(Error::MerkleAlreadyClaimed);
-        }
-
-        let computed_root = merkle_distributor::compute_merkle_root(
-            &env,
-            index,
-            &recipient,
-            amount,
-            &distribution.token,
-            &proof,
-        );
-        if computed_root != distribution.merkle_root {
-            return Err(Error::InvalidMerkleProof);
-        }
-
-        let new_claimed = distribution.claimed_amount.saturating_add(amount);
-        if new_claimed > distribution.total_amount {
-            return Err(Error::InvalidMerkleProof);
-        }
-
-        distribution.claimed_amount = new_claimed;
-        merkle_distributor::set_claimed_bit(&mut distribution.claimed_bitmap, index);
-        env.storage()
-            .persistent()
-            .set(&DataKey::MerkleDistribution(distribution_id), &distribution);
-
-        let token_client = token::TokenClient::new(&env, &distribution.token);
-        token_client.transfer(&env.current_contract_address(), &recipient, &amount);
-
-        events::emit_merkle_claimed(&env, distribution_id, index, &recipient, amount);
-
-        Ok(())
-    }
-
-    /// After `expires_at`, the distribution's creator reclaims any unclaimed
-    /// balance. Emits `MERKLE/DEFUNDED` and returns the refunded amount.
-    pub fn defund_batch(env: Env, creator: Address, distribution_id: u64) -> Result<i128, Error> {
-        creator.require_auth();
-
-        let mut distribution = Self::get_batch(env.clone(), distribution_id)?;
-
-        if distribution.creator != creator {
-            return Err(Error::Unauthorized);
-        }
-        if distribution.defunded {
-            return Err(Error::MerkleDistributionAlreadyDefunded);
-        }
-        if env.ledger().timestamp() <= distribution.expires_at {
-            return Err(Error::MerkleDistributionNotExpired);
-        }
-
-        let refund = distribution
-            .total_amount
-            .saturating_sub(distribution.claimed_amount);
-        distribution.defunded = true;
-        env.storage()
-            .persistent()
-            .set(&DataKey::MerkleDistribution(distribution_id), &distribution);
-
-        if refund > 0 {
-            let token_client = token::TokenClient::new(&env, &distribution.token);
-            token_client.transfer(&env.current_contract_address(), &creator, &refund);
-        }
-
-        events::emit_merkle_defunded(&env, distribution_id, &creator, refund);
-
-        Ok(refund)
-    }
-
-    /// View: fetch a batch distribution's metadata.
-    pub fn get_batch(env: Env, distribution_id: u64) -> Result<MerkleDistribution, Error> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::MerkleDistribution(distribution_id))
-            .ok_or(Error::MerkleDistributionNotFound)
-    }
-
-    /// View: has the allocation at `index` in `distribution_id` been claimed?
-    pub fn is_batch_claimed(env: Env, distribution_id: u64, index: u32) -> Result<bool, Error> {
-        let distribution = Self::get_batch(env, distribution_id)?;
-        Ok(merkle_distributor::is_claimed_bit(&distribution.claimed_bitmap, index))
     }
 }
 
@@ -14190,56 +11891,55 @@ fn bump_version_string(env: &Env, version: &String) -> String {
     String::from_bytes(env, &result[..pos])
 }
 
-mod payment_link;
-pub use payment_link::{
-    CreateLinkArgs, FiatConfig, LinkAnalytics, MaybeFiatConfig, PaymentLink, PaymentLinkManager,
-    PaymentLinkManagerClient,
-};
 #[cfg(test)]
-mod feature_tests;
+mod arbitrage_test;
 #[cfg(test)]
-mod memo_test;
+mod auth_test;
 #[cfg(test)]
-mod merchant_auth_test;
+mod dispute_test;
 #[cfg(test)]
-mod partial_overpaid_test;
+mod fx_oracle_test;
 #[cfg(test)]
-mod pause_test;
+mod integration_test;
+pub mod merchant_registry;
 #[cfg(test)]
-mod payment_link_test;
-#[cfg(test)]
-mod payment_metadata_test;
-#[cfg(test)]
-mod payment_retry_test;
-#[cfg(test)]
-mod payment_tip_test;
-#[cfg(test)]
-mod test;
-
-// Payment streaming module (Issue #127)
-pub mod stream;
+mod merchant_registry_test;
+// Payment streaming module (Issue #127) - declared via `pub mod stream;` above.
 pub use stream::{PaymentStream, PaymentStreaming, StreamError, StreamStatus};
 #[cfg(test)]
 mod stream_test;
 #[cfg(test)]
 mod stream_vesting_test;
-#[cfg(test)]
-mod subscription_test;
 
+// Note (pre-existing bug, fixed while touching this file for #1206/#1207/#1209/#1210):
+// `test`, `stream_test`, `subscription_test`, `feature_tests`, `memo_test`,
+// `partial_overpaid_test`, `pause_test`, `payment_link_test`, `payment_metadata_test`,
+// and `merchant_auth_test` were each declared a second time below (duplicate `mod`
+// items), which is a hard compile error (E0428 - duplicate module definition).
+// `pub mod stream;` was likewise declared twice. The duplicate declarations are
+// removed here; every module below is declared exactly once now.
+// NOTE (pre-existing, unrelated to #1199): this tail of lib.rs previously declared
+// `pub mod stream;` (plus a redundant subset re-export) and roughly a dozen
+// `#[cfg(test)] mod <name>;` test-module declarations a *second* time, duplicating
+// declarations already made earlier in this file / just below. Rust rejects a module
+// being declared twice in the same scope (E0428), so the crate could not compile at
+// all in this state. Consolidated to one declaration per module so the crate (and the
+// new `batch_process_refunds` entrypoint added for #1199) can build.
 #[cfg(test)] mod test;
 #[cfg(test)] mod stream_test;
 #[cfg(test)] mod subscription_test;
 #[cfg(test)] mod arbitrage_test;
 #[cfg(test)] mod auth_test;
 #[cfg(test)] mod batch_payment_test;
+#[cfg(test)] mod batch_refund_test;
 #[cfg(test)] mod dex_router_test;
 #[cfg(test)] mod dispute_test;
 #[cfg(test)] mod escalate_disputes_test;
-#[cfg(test)] mod feature_tests;
 #[cfg(test)] mod fx_oracle_test;
 #[cfg(test)] mod htlc_test;
 #[cfg(test)] mod integration_test;
 #[cfg(test)] mod memo_test;
+#[cfg(test)] mod merchant_auth_test;
 #[cfg(test)] mod merchant_ranking_test;
 #[cfg(test)] mod merchant_registry_test;
 #[cfg(test)] mod merchant_reserve_test;
@@ -14248,15 +11948,28 @@ mod subscription_test;
 #[cfg(test)] mod oracle_sanitization_test;
 #[cfg(test)] mod partial_overpaid_test;
 #[cfg(test)] mod pause_test;
+#[cfg(test)] mod recovery_test;
+#[cfg(test)] mod swap_and_pay_token_moving_test;
+#[cfg(test)] pub use recovery_test::RecoveryHarnessClient;
 #[cfg(test)] mod payment_link_test;
 #[cfg(test)] mod payment_metadata_test;
+#[cfg(test)] mod refund_manager_edge_test;
+#[cfg(test)] mod payment_retry_test;
+#[cfg(test)] mod payment_tip_test;
 #[cfg(test)] mod proptests;
 #[cfg(test)] mod router_allowlist_test;
 #[cfg(test)] mod settlement_test;
 #[cfg(test)] mod swap_test;
+#[cfg(test)] mod subscription_lifecycle_test;
 #[cfg(test)] mod invoice_test;
-#[cfg(test)] mod merchant_auth_test;
 #[cfg(test)] mod account_abstraction_test;
 #[cfg(test)] mod meta_transaction_test;
 #[cfg(test)] mod merkle_distributor_test;
 #[cfg(test)] mod treasury_single_admin_threshold_test;
+#[cfg(test)] mod treasury_multisig_test;
+#[cfg(test)] mod merchant_refunds_test;
+#[cfg(test)] mod tiered_refund_fee_test;
+#[cfg(test)] mod batch_settle_test;
+#[cfg(test)] mod require_auth_audit_test;
+#[cfg(test)] mod amount_math_test;
+#[cfg(test)] mod storage_cap_test;

@@ -32,7 +32,7 @@ document on every CI run to catch drift between them.
 | 20 | `UnsupportedToken` | The token address is not an accepted asset. | Using a token not configured for this deployment. | Use one of the supported token addresses for this environment. |
 | 21 | `AmountBelowMin` | Amount is below the configured minimum. | Payment/stake amount too small. | Increase the amount to at least the configured minimum. |
 | 22 | `AmountAboveMax` | Amount exceeds the configured maximum. | Payment/stake amount too large. | Reduce the amount, or split into multiple payments. |
-| 23 | `InvalidExpiry` | `expires_at` is invalid (e.g. in the past, or before `start_time`). | Passing a stale or malformed timestamp. | Pass a future Unix timestamp greater than "now". |
+| 23 | `InvalidExpiry` | `expires_at` is not later than the current ledger time, or is outside the allowed payment duration. | Creating a payment with an expired/too-near/too-distant expiry. | Pass a future expiry within the configured payment duration limits. |
 | 24 | `InvalidSettlement` | Settlement parameters/signatures failed validation. | Malformed or mismatched collaborative-settlement data. | Re-derive settlement data per `docs/` settlement guide and retry. |
 | 25 | `DuplicateIdempotencyKey` | `client_token` was already used for a different payment. | Retrying a request with the same idempotency key but different params. | Reuse the key only for byte-identical retries, or mint a new key. |
 | 26 | `InvalidAddress` | An address argument failed validation. | Passing a malformed or zero address. | Pass a valid Stellar/Soroban `Address`. |
@@ -78,27 +78,22 @@ document on every CI run to catch drift between them.
 | 65 | `RouteOutputInsufficient` | Aggregate route output is less than minimum output amount. | Swap output too low due to slippage or thin liquidity. | Re-quote with a lower minimum output, or reduce trade size. |
 | 66 | `BatchContainsDuplicates` | Batch payment creation contains duplicate payment IDs. | Submitting a batch where two or more entries share the same `payment_id`. | Ensure all `payment_id` values in the batch are unique. |
 | 67 | `InputTooLong` | A user-supplied string field exceeds its maximum allowed length. | `reason` > 256 chars in refund creation; `evidence` > 512 chars in dispute creation; `resolution_notes` > 512 chars in dispute rejection. | Shorten the field: `reason` ≤ 256 chars, `evidence` ≤ 512 chars, `resolution_notes` ≤ 512 chars. |
-| 68 | `TimelockNotExpired` | A timelocked admin action was executed before delay expired. | Executing action before timelock delay has elapsed. | Wait for the delay period to elapse. |
-| 69 | `InvalidEvidenceCid` | Evidence field is not a valid IPFS CID. | Passing a non-CID string as dispute evidence. | Pass a valid IPFS CID (v0 starting with Qm or v1 starting with bafy). |
-| 70 | `InvalidPaymentLink` | Payment link configuration or parameters are invalid. | Malformed payment link creation parameters. | Verify payment link arguments and try again. |
-| 71 | `KycLimitExceeded` | Payment amount or cumulative monthly volume exceeds merchant's KYC tier cap. | Single payment exceeds tier max, or cumulative monthly volume exceeds tier cap under ADR-0003. | Upgrade merchant KYC tier to increase payment volume limits. |
-| 87 | `InvalidMerkleLeafCount` | `leaf_count` passed to `create_batch` is zero or exceeds the maximum. | Creating a batch distribution with 0 or more than 10,000 leaves. | Pass a `leaf_count` between 1 and `MAX_MERKLE_BATCH_LEAVES`. |
-| 88 | `MerkleDistributionNotFound` | No Merkle batch distribution exists with the given `distribution_id`. | Typo'd or stale `distribution_id`. | Verify the ID via `get_batch`. |
-| 89 | `MerkleAlreadyClaimed` | This `(distribution_id, index)` allocation was already claimed. | Submitting the same claim twice. | No action needed — the recipient already received their funds. |
-| 90 | `InvalidMerkleProof` | The submitted proof does not resolve to the distribution's stored Merkle root. | Wrong `index`/`amount`/sibling hashes, or a proof built against a different tree. | Regenerate the proof with `sdk/src/merkle.ts` from the exact leaf set used to create the batch. |
-| 91 | `MerkleDistributionExpired` | The batch distribution's `expires_at` has passed. | Claiming after the distribution's claim window closed. | Claims must happen before `expires_at`; contact the creator about a new batch. |
-| 92 | `MerkleDistributionNotExpired` | Attempted to `defund_batch` before `expires_at`. | Calling `defund_batch` while claims are still open. | Wait until after `expires_at` to defund. |
-| 93 | `MerkleDistributionAlreadyDefunded` | The batch distribution was already defunded by its creator. | Calling `claim_batch_payment` or `defund_batch` again after defunding. | No action needed — the distribution is closed. |
-| 94 | `TreasuryExceedsSingleAdminThreshold` | Withdrawal amount exceeds the configured single-admin threshold. | Calling `withdraw_treasury` for more than `get_treasury_single_admin_threshold()` (default 1000 USDC). | Use `propose_treasury_withdrawal` / `approve_treasury_withdrawal` / `execute_treasury_withdrawal` for larger amounts, or lower the amount. |
-| 95 | `ExceedsTierSingleLimit` | Payment amount exceeds the merchant's KYC tier single-payment limit. | Merchant's KYC tier (`TIER_0_MAX_SINGLE` / `TIER_1_MAX_SINGLE` / `TIER_2_MAX_SINGLE`) can't cover this payment. | Reduce the amount, or upgrade the merchant's KYC tier. |
-| 96 | `ExceedsTierMonthlyLimit` | Payment would exceed the merchant's KYC tier monthly volume limit. | Cumulative volume for the current calendar month (UTC) plus this payment exceeds the tier's monthly cap. | Wait for the next calendar month, reduce the amount, or upgrade the merchant's KYC tier. |
+| 68 | `TimelockNotExpired` | A timelocked admin action was executed before its delay expired. | Executing a queued admin action before its `execute_after` timestamp. | Wait until the action's timelock expires before executing it. |
+| 69 | `InvalidEvidenceCid` | Evidence is not a valid IPFS CID (CIDv0 or CIDv1). | Supplying evidence that does not match the supported CID format. | Provide a valid IPFS CIDv0 (`Qm...`) or CIDv1 (`bafy...`). |
+| 70 | `UnapprovedRouter` | DEX router is not in the admin-managed approved-router list; an empty list disables all swaps. | `swap_and_pay` or `swap_and_pay_multi_route` uses a router that has not been approved. | Have an admin approve the intended router with `add_approved_router`. |
 | 404 | `PaymentNotFound` | No payment exists with the given `payment_id`. | Typo'd ID, or payment was never created. | Verify the ID via `get_payment` / listing endpoints. |
 | 405 | `RefundNotFound` | No refund exists with the given `refund_id`. | Typo'd ID, or refund was never created. | Verify the ID via `get_refund` / `get_payment_refunds`. |
 | 406 | `InvalidAmount` | Amount is zero, negative, or otherwise invalid. | Passing a non-positive amount to a payment/refund call. | Pass a strictly positive `i128` amount. |
-| 88 | `OracleStale` | FX rate used by `confirm_payment`/`verify_payment` is older than the PaymentProcessor's own configured staleness threshold. | `MAX_ORACLE_STALENESS_SECS` (default 5 minutes) or the admin-configured override via `set_oracle_staleness_threshold` has elapsed since the rate was last updated, or the FX oracle itself reports the rate as stale. | Trigger (or wait for) an oracle rate update, or raise the threshold via `set_oracle_staleness_threshold` if 5 minutes is too strict for your deployment. |
-| 89 | `DepositAddressInUse` | The requested `deposit_address` is already assigned to another open (`Pending`, unexpired) payment. | Reusing a deposit address across two concurrently-open payments (Issue #1032 spam mitigation). | Use a fresh deposit address, or wait for the existing payment on that address to resolve or expire. |
 
-> **Note:** Every `Error` variant has a unique discriminant — there are no code collisions in the current Rust source.
+> **Note on code collisions:** `Error` currently assigns discriminant `88` to
+> three variants (`OracleStale`, `SettlementIntervalNotElapsed`,
+> `InvalidRetryTarget`) and discriminant `89` to three variants
+> (`DepositAddressInUse`, `SettlementBelowMinimum`, `TipExceedsMax`). This
+> table reflects the enum as written in `fluxapay/src/lib.rs`; resolving the
+> collision would alter wire-level error codes for existing integrators and
+> should be its own tracked change (see `scripts/check-error-codes-doc-sync.js`,
+> which treats a repeated code as valid only when every name sharing it here
+> also shares it in the Rust source).
 
 ## `AccessControlError` (`fluxapay/src/access_control.rs`)
 
@@ -164,9 +159,19 @@ document on every CI run to catch drift between them.
 | 6 | `PayoutAddressNotWhitelisted` | Payout address is not on the merchant's approved list. | Withdrawing to an address that wasn't whitelisted. | Whitelist the payout address before withdrawing to it. |
 | 7 | `WhitelistModeRequiresBusinessTier` | Only Business-tier merchants may enable whitelist mode. | Enabling customer whitelist mode below Business tier. | Upgrade the merchant to Business tier first. |
 | 8 | `PayerNotWhitelisted` | Payer is not in the merchant's customer whitelist. | Whitelist mode is on and the payer isn't listed. | Merchant must add the payer to the whitelist. |
+| 9 | `ProposalNotFound` | No suspension proposal exists with the given ID. | Voting, executing, or releasing stake for an unknown proposal. | Verify the proposal ID. |
+| 10 | `ProposalExpired` | The suspension proposal's voting window has closed. | Voting or executing after its expiry. | Create a new proposal. |
+| 11 | `DuplicateVote` | Voter has already voted on this suspension proposal. | Casting a second vote for the same proposal. | Each voter may vote once per proposal. |
 | 12 | `KycLimitExceeded` | Single payment or cumulative monthly volume exceeds merchant's KYC tier cap. | Merchant at tier 0 or tier 1 breached per-payment or monthly limit. | Upgrade merchant KYC tier. |
-| 15 | `TierSingleLimitExceeded` | Payment amount exceeds the merchant's KYC tier single-payment limit. | `check_kyc_limit` called from `create_payment` with `amount > tier_single_max`. | Reduce the amount, or upgrade the merchant's KYC tier. |
-| 16 | `TierMonthlyLimitExceeded` | Payment would exceed the merchant's KYC tier monthly volume limit. | `check_kyc_limit` / `check_monthly_limit_only` found current-month volume plus this amount exceeds the tier's monthly cap. | Wait for the next calendar month, reduce the amount, or upgrade the merchant's KYC tier. |
+| 13 | `PageSizeTooLarge` | Merchant query requested a page larger than the supported maximum. | Passing an excessive pagination limit. | Use a smaller page size. |
+| 14 | `ProposalAlreadyExecuted` | Suspension proposal has already been executed. | Re-executing a completed suspension. | No action is needed; the merchant is already suspended by this proposal. |
+| 15 | `ProposalThresholdNotMet` | Approval stake has not reached the proposal's configured quorum. | Executing before enough stake votes approve. | Wait for more eligible stake to vote in favour. |
+| 16 | `SuspensionStakeNotFound` | Voter has not locked stake for this proposal. | Voting without first locking governance tokens. | Lock the configured governance token before voting. |
+| 17 | `InvalidStakeAmount` | Stake is below the minimum or cannot be represented safely. | Locking less than the minimum stake. | Lock at least `MIN_ARBITRATOR_STAKE`. |
+| 18 | `InvalidSuspensionConfiguration` | Quorum or proposal lifetime is outside the allowed range. | Setting quorum outside 1–10,000 bps or a zero lifetime. | Use a quorum from 1–10,000 bps and a positive lifetime. |
+| 19 | `GovernanceTokenNotConfigured` | No governance token has been configured for suspension voting. | Creating a proposal before token setup. | Configure the governance token as admin before proposing. |
+| 20 | `SuspensionVotingStarted` | Stake registration is closed after the first vote. | Locking stake after voting began. | Lock eligible stake before the first vote. |
+| 21 | `ProposalNotFinalized` | Stake cannot be released while the proposal remains open. | Releasing stake before execution or expiry. | Execute the approved proposal or wait for expiry. |
 
 ## `MerchantAuthError` (`fluxapay/src/merchant_auth.rs`)
 
@@ -247,68 +252,13 @@ Notes:
 
 ## Error Enum (`fluxapay::Error`)
 
-| Variant | Code |
-|---|---|
-| Unauthorized | 1 |
-| PaymentAlreadyExists | 2 |
-| PaymentExpired | 3 |
-| InvalidPaymentId | 4 |
-| RefundAlreadyProcessed | 8 |
-| DisputeNotFound | 9 |
-| DisputeAlreadyResolved | 12 |
-| PaymentAlreadyProcessed | 14 |
-| AccessControlError | 15 |
-| RefundExceedsPayment | 16 |
-| ContractPaused | 17 |
-| RateLimitExceeded | 18 |
-| RefundCancelled | 19 |
-| UnsupportedToken | 20 |
-| AmountBelowMin | 21 |
-| AmountAboveMax | 22 |
-| InvalidExpiry | 23 |
-| InvalidSettlement | 24 |
-| DuplicateIdempotencyKey | 25 |
-| InvalidAddress | 26 |
-| ArbitrageDetected | 27 |
-| SwapPathInvalid | 28 |
-| OraclePriceDeviation | 29 |
-| SubscriptionInGracePeriod | 30 |
-| SubscriptionRetryExhausted | 31 |
-| InvalidResumeTimestamp | 32 |
-| MerchantAuthError | 33 |
-| TierVolumeLimitExceeded | 34 |
-| BatchTooLarge | 35 |
-| RefundExpired | 36 |
-| InsufficientArbitrators | 37 |
-| ArbitrationVotingThresholdNotMet | 38 |
-| FeeProposalNotReady | 39 |
-| InvalidEvidenceFormat | 40 |
-| InvalidSettlementSignature | 41 |
-| RefundCooldownNotElapsed | 42 |
-| Reentrancy | 43 |
-| NoFeeProposal | 44 |
-| StaleOracleRate | 45 |
-| LinkExpired / InsufficientTreasuryBalance | 46 |
-| MetadataValueTooLong | 47 |
-| UpgradeFailed | 48 |
-| MetadataTooLarge | 49 |
-| InvalidMemoType | 50 |
-| MemoTooLong | 51 |
-| InvalidMemoId | 52 |
-| PayerNotWhitelisted | 53 |
-| LinkMaxUsesReached / DirectTransferNotDisputable / MaxRetriesExceeded / InvalidStatusTransition | 54 |
-| RateDeviationExceeded | 55 |
-| DisputeRateLimitExceeded | 54 |
-| PaymentNotFound | 404 |
-| RefundNotFound | 405 |
-| InvalidAmount | 406 |
-
-> Several variants above intentionally or unintentionally share the same
-> numeric discriminant (e.g. `46`, `54`) in the current contract source.
-> This table reflects the enum as written in `fluxapay/src/lib.rs` rather
-> than resolving that pre-existing duplication, which is out of scope for
-> this change. Resolving it would alter wire-level error codes for
-> existing integrators and should be its own tracked change.
+This is the same enum documented by the **Core** table at the top of this
+document — see that table for the full `code -> name` mapping. Keeping a
+single table (rather than this list duplicating it with independently
+hand-maintained numbering) is intentional: the previous copy here had
+drifted out of sync with `fluxapay/src/lib.rs::Error` and is why issue
+#1193 added `scripts/check-error-codes-doc-sync.js` to catch this class of
+drift going forward.
 
 ## Refund-Specific Errors Most Relevant to Tiered Fees
 

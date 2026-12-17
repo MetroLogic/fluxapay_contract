@@ -2583,18 +2583,41 @@ fn test_create_payment_explicit_expires_at_overrides_duration() {
 fn test_create_payment_past_expires_at_fails() {
     let env = Env::default();
     env.mock_all_auths();
-    let (admin, client) = setup_payment_processor(&env);
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
+    let (_admin, client) = setup_payment_processor(&env);
 
     let merchant_id = Address::generate(&env);
-    client.grant_role(&admin, &role_merchant(&env), &merchant_id);
-
     let now = env.ledger().timestamp();
-    // expires_at in the past (or equal to now)
-    let payment_id = String::from_str(&env, "pay_past_expiry");
-    let mut args = create_payment_args(&env, &payment_id, &merchant_id, 1000i128);
-    args.expires_at = Some(now);
-    let result = client.try_create_payment(&args);
-    assert_eq!(result, Err(Ok(Error::InvalidExpiry)));
+    for (payment_id, expires_at) in [
+        ("pay_past_expiry", now - 1),
+        ("pay_current_expiry", now),
+    ] {
+        let payment_id = String::from_str(&env, payment_id);
+        let mut args = create_payment_args(&env, &payment_id, &merchant_id, 1000i128);
+        args.expires_at = Some(expires_at);
+        assert_eq!(
+            client.try_create_payment(&args),
+            Err(Ok(Error::InvalidExpiry))
+        );
+    }
+}
+
+#[test]
+fn test_create_payment_rejects_non_positive_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, client) = setup_payment_processor(&env);
+
+    let merchant_id = Address::generate(&env);
+    let amount = 0i128;
+    for (payment_id, amount) in [("pay_zero_amount", amount), ("pay_negative_amount", -1)] {
+        let payment_id = String::from_str(&env, payment_id);
+        let args = create_payment_args(&env, &payment_id, &merchant_id, amount);
+        assert_eq!(
+            client.try_create_payment(&args),
+            Err(Ok(Error::InvalidAmount))
+        );
+    }
 }
 
 #[test]
@@ -4459,6 +4482,42 @@ fn test_version_after_init() {
     assert_eq!(get_ver, String::from_str(&env, "1.0.0"));
 }
 
+/// Issue #1205: get_contract_info aggregates version, pause state, the
+/// configured settlement token, admin, and multi-sig config into one
+/// read-only view, and reflects config changes made after initialization.
+#[test]
+fn test_get_contract_info_reflects_config() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, client) = setup_payment_processor(&env);
+
+    // Freshly initialized: no token configured yet, not paused, default
+    // (unconfigured) multi-sig settings.
+    let info = client.get_contract_info();
+    assert_eq!(info.version, String::from_str(&env, "1.0.0"));
+    assert_eq!(info.admin, Some(admin.clone()));
+    assert!(!info.pause_info.global.paused);
+    assert!(!info.pause_info.creation.paused);
+    assert_eq!(info.token, None);
+    assert_eq!(info.multisig_threshold, 1);
+    assert_eq!(info.multisig_signers.len(), 0);
+
+    // Configure the settlement token; get_contract_info should reflect it.
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    client.set_usdc_token(&admin, &token);
+
+    let info2 = client.get_contract_info();
+    assert_eq!(info2.token, Some(token));
+
+    // Pausing globally should be reflected too.
+    client.set_global_pause(&admin, &true, &String::from_str(&env, "maintenance"));
+    let info3 = client.get_contract_info();
+    assert!(info3.pause_info.global.paused);
+}
+
 #[test]
 fn test_payment_processor_set_version_validates_and_emits_event() {
     let env = Env::default();
@@ -5336,6 +5395,60 @@ fn test_idempotency_still_blocks_during_active_window() {
     args2.payment_id = String::from_str(&env, "pay_active_other");
     let result = client.try_create_payment(&args2);
     assert_eq!(result, Err(Ok(Error::DuplicateIdempotencyKey)));
+}
+
+/// Issue #1184: the client_token -> payment_id key is payment-scoped, has a
+/// TTL, blocks active-window reuse with a different id, and is freed on cancel
+/// so the token can be reused.
+#[test]
+fn test_idempotency_ttl_and_token_reuse_lifecycle() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, client) = setup_payment_processor(&env);
+
+    let merchant_id = Address::generate(&env);
+    client.grant_role(&admin, &role_merchant(&env), &merchant_id);
+
+    let token = String::from_str(&env, "tok_ttl_lifecycle");
+    let payment_id = String::from_str(&env, "pay_ttl_lifecycle");
+    let mut args = create_payment_args(&env, &payment_id, &merchant_id, 1000);
+    args.client_token = Some(token.clone());
+    client.create_payment(&args);
+
+    let key = DataKey::IdempotencyKey(crate::data_keys::idempotency_key_to_key(&env, &token));
+    let ttl_at_creation = env.as_contract(&client.address, || {
+        env.storage().persistent().get_ttl(&key).unwrap()
+    });
+    assert!(ttl_at_creation > 0, "idempotency key must carry a TTL");
+
+    // Active-window retry with the same token AND payment_id returns the same
+    // payment and must not shorten the key's lifetime.
+    let retry = client.create_payment(&args);
+    assert_eq!(retry.payment_id, payment_id);
+    let ttl_after_retry = env.as_contract(&client.address, || {
+        env.storage().persistent().get_ttl(&key).unwrap()
+    });
+    assert!(ttl_after_retry >= ttl_at_creation);
+
+    // A different payment_id with the same live token is blocked.
+    let mut conflicting = args.clone();
+    conflicting.payment_id = String::from_str(&env, "pay_ttl_conflict");
+    assert_eq!(
+        client.try_create_payment(&conflicting),
+        Err(Ok(Error::DuplicateIdempotencyKey))
+    );
+
+    // Cancelling releases the reverse map and the forward key.
+    client.cancel_payment(&merchant_id, &payment_id);
+    let stored = env.as_contract(&client.address, || {
+        env.storage().persistent().get::<DataKey, String>(&key)
+    });
+    assert!(stored.is_none(), "cancelled payment must free its client_token");
+
+    let reused_id = String::from_str(&env, "pay_ttl_reused");
+    let mut reused_args = create_payment_args(&env, &reused_id, &merchant_id, 1000);
+    reused_args.client_token = Some(token.clone());
+    assert_eq!(client.create_payment(&reused_args).payment_id, reused_id);
 }
 
 // =============================================================================
@@ -7103,6 +7216,70 @@ fn test_batch_expire_payments_confirmed_payment_not_expired() {
 
     let count = client.batch_expire_payments(&batch_ids).unwrap();
     assert_eq!(count, 0);
+}
+
+#[test]
+fn test_batch_expire_payments_exactly_50_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, client) = setup_payment_processor(&env);
+
+    let merchant_id = Address::generate(&env);
+    client.grant_role(&admin, &role_merchant(&env), &merchant_id);
+
+    let initial_ts = env.ledger().timestamp();
+    let mut payment_ids = vec![&env];
+    for i in 0..50 {
+        let id_buf = [b'a', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        let payment_id = String::from_str(&env, core::str::from_utf8(&id_buf).unwrap());
+        let mut args = create_payment_args(&env, &payment_id, &merchant_id, 100_000_000i128);
+        args.expires_at = Some(initial_ts + 1000);
+        client.create_payment(&args);
+        payment_ids.push_back(payment_id);
+    }
+    assert_eq!(payment_ids.len(), 50);
+
+    env.ledger().set_timestamp(initial_ts + 2000);
+    assert_eq!(client.batch_expire_payments(&payment_ids), 50);
+
+    for id in payment_ids.iter() {
+        assert_eq!(
+            client.get_payment(&id).status,
+            PaymentStatus::Expired,
+            "all 50 payments should be expired"
+        );
+    }
+}
+
+#[test]
+fn test_batch_expire_payments_51_is_capped_at_50() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, client) = setup_payment_processor(&env);
+
+    let merchant_id = Address::generate(&env);
+    client.grant_role(&admin, &role_merchant(&env), &merchant_id);
+
+    let initial_ts = env.ledger().timestamp();
+    let mut payment_ids = vec![&env];
+    for i in 0..51 {
+        let id_buf = [b'b', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        let payment_id = String::from_str(&env, core::str::from_utf8(&id_buf).unwrap());
+        let mut args = create_payment_args(&env, &payment_id, &merchant_id, 100_000_000i128);
+        args.expires_at = Some(initial_ts + 1000);
+        client.create_payment(&args);
+        payment_ids.push_back(payment_id);
+    }
+
+    env.ledger().set_timestamp(initial_ts + 2000);
+    // The implementation trims batches to the 50-item cap (no error).
+    assert_eq!(client.batch_expire_payments(&payment_ids), 50);
+
+    let expired = payment_ids
+        .iter()
+        .filter(|id| client.get_payment(&id).status == PaymentStatus::Expired)
+        .count();
+    assert_eq!(expired, 50, "exactly 50 payments must be expired per call");
 }
 
 #[test]

@@ -51,6 +51,49 @@ Automated in CI workflow (`ci.yml`) and runnable locally:
 
 ---
 
+## Feature Status
+
+A quick reference for integrators: what's production-ready today versus
+still in progress, verified directly against the current contract code
+(not just this README's prose). Every "Implemented" row below ships behind
+its own Soroban feature flag or lives in the primary `PaymentProcessor`
+contract — see [docs/feature-flags.md](docs/feature-flags.md) for which.
+
+This table is checked for drift in code review whenever `fluxapay/src/*.rs`
+changes; see [CONTRIBUTING.md](CONTRIBUTING.md) for the review checklist
+item that keeps it in sync.
+
+| Feature | Status | Code / Guide |
+|---|---|---|
+| Core payments (create / verify / settle) | Implemented | [docs/architecture.md](docs/architecture.md) |
+| Merchant REST API & webhooks | Implemented | [OpenAPI reference](docs/openapi.yaml), [docs/webhooks.md](docs/webhooks.md) |
+| Merchant dashboard | Implemented | [dashboard/README.md](dashboard/README.md) |
+| TypeScript SDK | Implemented | [sdk/README.md](sdk/README.md) |
+| Refunds (full & partial) | Implemented | [Refunds](#refunds) below, `fluxapay/src/refund_manager.rs` |
+| Payment links (fixed USDC amount) | Implemented | `fluxapay/src/payment_link.rs` |
+| Payment links — multi-currency / fiat (FX oracle conversion) | Implemented | `fluxapay/src/fx_oracle.rs`, `fluxapay/src/payment_link.rs` (property-tested: `fluxapay/src/proptests.rs`) |
+| Invoices | Implemented | `fluxapay/src/payment_link.rs`, `fluxapay/src/invoice_test.rs` |
+| Subscriptions / recurring billing | Implemented | [docs/subscription-guide.md](docs/subscription-guide.md) |
+| Dispute resolution | Implemented | [docs/disputes.md](docs/disputes.md), [docs/dispute-resolution-guide.md](docs/dispute-resolution-guide.md) |
+| Payment streams (payroll / milestones) | Implemented | [docs/payment-streams-guide.md](docs/payment-streams-guide.md) |
+| Merkle batch payments (bulk payroll / airdrops) | Implemented | [docs/merkle-batch-payments.md](docs/merkle-batch-payments.md) |
+| HTLC escrow (cross-chain atomic swaps) | Implemented | [docs/htlc-guide.md](docs/htlc-guide.md) — feature-gated (`contract-htlc`), see note there |
+| DEX router / token swaps | **Partial (simulated)** | [docs/ADR-0005: DEX Simulation-to-Real Migration](docs/ADR-0005-dex-simulation-to-real-migration.md) — quotes and settlement are simulated locally, not yet routed through a real on-chain DEX |
+| Account abstraction — session keys & spending policies | Implemented | [docs/account-abstraction.md](docs/account-abstraction.md) |
+| Merchant → sub-account delegation | Implemented | [docs/account-abstraction.md](docs/account-abstraction.md) (see "Merchant → sub-account delegation") |
+| Sponsored meta-transactions | Implemented | [docs/sponsored-meta-transactions.md](docs/sponsored-meta-transactions.md) |
+| Offline signing (air-gapped transactions) | Implemented | [docs/account-abstraction.md](docs/account-abstraction.md#offline-signing-air-gapped-transactions) |
+| Merchant registry / KYC tiers | Implemented | [docs/merchant-registry-api-reference.md](docs/merchant-registry-api-reference.md) |
+| Webhooks | Implemented | [docs/webhooks.md](docs/webhooks.md) |
+| SEP-10 authentication | Implemented | [docs/quickstart.md](docs/quickstart.md#1-authenticate-with-sep-10-issue-675) |
+| SEP-6 / SEP-24 anchor settlement (fiat off-ramp) | Implemented | [docs/sep6-sep24-anchor-integration.md](docs/sep6-sep24-anchor-integration.md), `indexer/src/settlement.ts` |
+| Treasury governance / multisig admin | Implemented | [ADR-0004: Multi-Sig Admin Governance](docs/ADR-0004-multisig-admin-governance.md), [docs/treasury-governance.md](docs/treasury-governance.md) |
+
+Anything not listed above (including items under "Tech Stack (Planned)" and
+"Roadmap" below) should be treated as **planned** — not yet started on-chain.
+
+---
+
 ## What Problem does Fluxapay solve?
 
 Despite growing crypto adoption, everyday commerce remains largely fiat-based.
@@ -156,6 +199,15 @@ Merchant lifecycle and response steps: [docs/disputes.md](docs/disputes.md). For
 
 See the full guide: [docs/payment-streams-guide.md](docs/payment-streams-guide.md)
 
+### 6) Merkle batch payments (payroll / airdrops)
+
+•⁠ ⁠Payer commits one 32-byte Merkle root over `(index, recipient, amount)` allocations and funds the total in a single transaction
+•⁠ ⁠Each recipient claims their own allocation with an O(log N) inclusion proof — no per-recipient transaction from the payer
+•⁠ ⁠Claims are tracked with a per-distribution bitmap to reject double-claims
+•⁠ ⁠After expiry, the creator reclaims any unclaimed balance
+
+See the full guide: [docs/merkle-batch-payments.md](docs/merkle-batch-payments.md)
+
 ## Tech Stack (Planned)
 
 •⁠ ⁠*Blockchain:* Stellar  
@@ -181,15 +233,27 @@ Make stablecoin payments simple, practical, and accessible so merchants can sell
 
 ## Roadmap
 
-•⁠ ⁠[ ] Core payment gateway (USDC on Stellar)
-•⁠ ⁠[ ] Merchant dashboard
-•⁠ ⁠[ ] API for payments + webhooks
-•⁠ ⁠[ ] Payment links
-•⁠ ⁠[ ] Invoicing
-•⁠ ⁠[ ] SDKs
-•⁠ ⁠[ ] Fiat settlement integrations
-•⁠ ⁠[ ] Refunds & dispute tooling (where applicable)
-•⁠ ⁠[ ] Multi-currency support & expanded stablecoins
+This list reflects the [Feature Status](#feature-status) table above. Roadmap items are grouped so shipped functionality is not confused with active or future work.
+
+### Shipped
+
+- [x] Core payment gateway (USDC on Stellar) — [architecture and status](docs/architecture.md)
+- [x] Merchant REST API and webhooks — [OpenAPI reference](docs/openapi.yaml), [webhooks guide](docs/webhooks.md)
+- [x] Merchant dashboard — [dashboard implementation and setup](dashboard/README.md)
+- [x] Payment links, including fixed-USDC and multi-currency fiat configurations — `fluxapay/src/payment_link.rs`, `fluxapay/src/fx_oracle.rs`
+- [x] Invoicing — [invoice implementation](fluxapay/src/invoice_test.rs)
+- [x] TypeScript SDK — [SDK guide](sdk/README.md)
+- [x] Full and partial refunds, and dispute tooling — [refunds](#refunds), [disputes guide](docs/disputes.md)
+- [x] SEP-6 / SEP-24 anchor settlement integration — [integration guide](docs/sep6-sep24-anchor-integration.md)
+
+### In Progress
+
+- [ ] Real DEX routing and token swaps — the current router is simulated locally: quotes and settlement do not execute real on-chain swaps. See [DEX router status](docs/dex-router-status.md) and [ADR-0005](docs/ADR-0005-dex-simulation-to-real-migration.md).
+
+### Planned
+
+- [ ] Expanded stablecoin rail support beyond the current USDC payment flow — no additional stablecoin implementation is listed in [Feature Status](#feature-status)
+- [ ] Broader production fiat payout partner integrations and operational coverage — track current anchor settlement support in [SEP-6 / SEP-24 integration documentation](docs/sep6-sep24-anchor-integration.md)
 
 ## Contributing
 
@@ -364,3 +428,14 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 - #980: feat: add input validation for payment amount field on checkout page
 <!-- handsoff-issue-969 -->
 - #969: feat: add date range and currency filters to dashboard transactions table
+
+<!-- handsoff-issue-1140 -->
+- #1140: tech-debt: migrate env.events().publish calls to #[contractevent] structs
+
+<!-- handsoff-issue-1141 -->
+- #1141: refactor: remove shadowed refund helper duplicates and #[allow(dead_code)]
+<!-- handsoff-issue-1131 -->
+- #1131: test: wire htlc_test.rs into the test build or delete it
+
+<!-- handsoff-issue-1134 -->
+- #1134: test: wire treasury_multisig_test.rs into the test build
