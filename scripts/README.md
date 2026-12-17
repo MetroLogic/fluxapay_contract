@@ -126,6 +126,15 @@ script must exit non-zero and print the missing path.
 | `POLL_INTERVAL_MS` | No | `60000` | Poll interval in milliseconds |
 | `NETWORK_PASSPHRASE` | No | `Networks.TESTNET` | Stellar network passphrase |
 
+### `pre-mainnet-check.sh`
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `STELLAR_WASM_LIMIT_BYTES` | No | `131072` | Network cap on uploaded contract code. Any `.wasm` in `target/wasm32-unknown-unknown/release` above it fails the check with the overage in bytes |
+| `MAX_WASM_SIZE_KB` | No | `100` | Project size budget per artifact, same value CI uses |
+
+Each artifact's size is printed in the report. If `fluxapay.wasm` differs from `.wasm-size-baseline`, the delta is shown; run `scripts/update-wasm-baseline.sh` when the change is expected.
+
 ### `htlc-sweep.js`
 
 | Variable | Required | Default | Description |

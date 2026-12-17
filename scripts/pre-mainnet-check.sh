@@ -6,6 +6,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Stellar network cap on uploaded contract code (ledger setting
+# contract_max_size_bytes). Update this when the network config changes;
+# `stellar network settings` shows the live value.
+STELLAR_WASM_LIMIT_BYTES="${STELLAR_WASM_LIMIT_BYTES:-131072}"
+
 PASS=0
 FAIL=0
 MAX_WASM_SIZE_KB="${MAX_WASM_SIZE_KB:-100}"
@@ -47,31 +52,39 @@ check_ci() {
 
 # ── 2. WASM binary exists and size is within limits ──────────────────────────
 check_wasm() {
-  local name="WASM binary exists and size ≤ ${MAX_WASM_SIZE_KB} KB"
+  local name="WASM binaries within network limit (${STELLAR_WASM_LIMIT_BYTES} bytes) and budget (${MAX_WASM_SIZE_KB} KB)"
   local dir="target/wasm32-unknown-unknown/release"
   local max_bytes=$((MAX_WASM_SIZE_KB * 1024))
   if [[ ! -d "$dir" ]]; then
     bad "$name (no release WASM dir; run cargo build --release --target wasm32-unknown-unknown)"
     return
   fi
-  local found=0
-  local oversized=0
+  local baseline=""
+  [[ -f .wasm-size-baseline ]] && baseline="$(tr -d '[:space:]' < .wasm-size-baseline)"
+  local found=0 over_network=0 over_budget=0
   shopt -s nullglob
   for wasm in "$dir"/*.wasm; do
     found=1
-    local size
+    local size note=""
     size="$(wc -c < "$wasm" | tr -d ' ')"
-    if (( size > max_bytes )); then
-      oversized=1
-      echo "    - $(basename "$wasm"): $size bytes (OVER)"
-    else
-      echo "    - $(basename "$wasm"): $size bytes"
+    if (( size > STELLAR_WASM_LIMIT_BYTES )); then
+      over_network=1
+      note=" (OVER network limit by $((size - STELLAR_WASM_LIMIT_BYTES)) bytes)"
+    elif (( size > max_bytes )); then
+      over_budget=1
+      note=" (OVER ${MAX_WASM_SIZE_KB} KB budget by $((size - max_bytes)) bytes)"
+    fi
+    echo "    - $(basename "$wasm"): $size bytes$note"
+    if [[ "$(basename "$wasm")" == "fluxapay.wasm" && "$baseline" =~ ^[0-9]+$ && "$size" != "$baseline" ]]; then
+      echo "      differs from .wasm-size-baseline ($baseline bytes, delta $((size - baseline))); run scripts/update-wasm-baseline.sh if expected"
     fi
   done
   shopt -u nullglob
   if (( found == 0 )); then
     bad "$name (no .wasm files found)"
-  elif (( oversized == 1 )); then
+  elif (( over_network == 1 )); then
+    bad "$name (artifact exceeds the Stellar network limit; deployment would fail on-chain)"
+  elif (( over_budget == 1 )); then
     bad "$name"
   else
     ok "$name"
