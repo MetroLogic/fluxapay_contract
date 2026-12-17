@@ -439,3 +439,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
+
+<!-- handsoff-issue-1314 -->
+- #1314: fix: subscription.rs uses Ok() instead of Ok(()) in multiple return sites
