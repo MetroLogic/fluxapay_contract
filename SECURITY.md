@@ -136,13 +136,6 @@ The policy is intentionally scoped to the `AdminAction` proposal set in the `Acc
 
 The following are **not eligible** for rewards or coordinated disclosure:
 
-- Stellar / Soroban platform vulnerabilities (report to Stellar Development Foundation)
-- Front-end web applications, dashboards, or off-chain APIs
-- TypeScript SDK (`sdk/`) — unless the issue causes an on-chain security impact
-- Off-chain indexer (`indexer/`)
-- Third-party DEX protocol internals (only the DexRouter interface to them is in scope)
-- Infrastructure, CI/CD scripts, and deployment automation (except where they affect on-chain security assumptions)
-- Economic / game-theoretic analysis of fee parameters (unless directly exploitable on-chain)
-- Issues already listed in a public GitHub issue or known limitation in documentation
-- Vulnerabilities requiring physical access to a developer's machine
-- Social engineering attacks
+- Stellar / Soroban platform vulnerabilities (report to Stellar Devel
+
+/* … truncated 674 chars — edit only what you need near the top … */
