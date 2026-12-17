@@ -439,3 +439,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
+
+<!-- handsoff-issue-1326 -->
+- #1326: security: settle_dispute_collaboratively does not validate buyer/merchant pubkeys against stored identities
