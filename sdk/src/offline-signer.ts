@@ -1,6 +1,106 @@
 import { AssembledTransaction } from "@stellar/stellar-sdk/contract";
 import { Client as ContractClient } from "./contracts/fluxapay/src/index.js";
 
+/**
+ * Thrown by `offlineSign` when the XDR string cannot be parsed as a valid
+ * Stellar `TransactionEnvelope`. The original XDR is included in the message
+ * so callers can log or display it without additional lookups.
+ */
+export class InvalidTransactionEnvelopeError extends Error {
+  /** The raw XDR string that failed validation. */
+  readonly xdr: string;
+  /** Underlying parse error from the Stellar SDK, if available. */
+  readonly cause?: unknown;
+
+  constructor(xdr: string, cause?: unknown) {
+    const preview = xdr.length > 80 ? `${xdr.slice(0, 80)}…` : xdr;
+    super(`Invalid transaction envelope XDR: "${preview}"`);
+    this.name = "InvalidTransactionEnvelopeError";
+    this.xdr = xdr;
+    this.cause = cause;
+  }
+}
+
+/**
+ * Validate that `xdr` parses as a Stellar `TransactionEnvelope` and that
+ * the given `publicKey` has not already signed it.
+ *
+ * - Throws `InvalidTransactionEnvelopeError` if the XDR is malformed.
+ * - Returns `{ alreadySigned: true }` if the keypair's signature is already
+ *   present in the envelope (the caller should warn or skip re-signing).
+ */
+export async function validateEnvelopeForSigning(
+  xdr: string,
+  publicKey?: string,
+): Promise<{ alreadySigned: boolean }> {
+  const { TransactionEnvelope } = await import("@stellar/stellar-sdk/xdr");
+
+  let envelope: ReturnType<typeof TransactionEnvelope.fromXDR>;
+  try {
+    envelope = TransactionEnvelope.fromXDR(xdr, "base64");
+  } catch (err) {
+    throw new InvalidTransactionEnvelopeError(xdr, err);
+  }
+
+  if (!publicKey) {
+    return { alreadySigned: false };
+  }
+
+  // Collect existing signature hints from the envelope.
+  let signatures: Array<{ hint: () => Buffer }> = [];
+  try {
+    const inner = envelope.value();
+    if (inner && typeof (inner as any).signatures === "function") {
+      signatures = (inner as any).signatures();
+    }
+  } catch {
+    // Couldn't inspect signatures — not a blocking error.
+    return { alreadySigned: false };
+  }
+
+  // A Stellar signature hint is the last 4 bytes of the ed25519 public key.
+  const { Keypair } = await import("@stellar/stellar-sdk");
+  let hint: Buffer;
+  try {
+    hint = Keypair.fromPublicKey(publicKey).signatureHint();
+  } catch {
+    return { alreadySigned: false };
+  }
+
+  const alreadySigned = signatures.some(
+    (sig) => sig.hint().toString("hex") === hint.toString("hex"),
+  );
+
+  return { alreadySigned };
+}
+
+/**
+ * Sign a transaction XDR envelope after validating it client-side.
+ *
+ * Unlike the lower-level `FluxapayOfflineSigner.sign`, this helper performs
+ * pre-signing validation so callers receive a typed error for malformed XDR
+ * rather than an opaque Stellar SDK exception.
+ *
+ * @throws `InvalidTransactionEnvelopeError` if `xdr` is not a valid envelope.
+ * @returns An object containing the `signedXdr` and an `alreadySigned` flag
+ *   that is `true` when the keypair's signature was already in the envelope.
+ */
+export async function offlineSign(params: {
+  xdr: string;
+  signerKeypair: { publicKey(): string; sign(data: Buffer): Buffer };
+  networkPassphrase: string;
+}): Promise<{ signedXdr: string; alreadySigned: boolean }> {
+  const { xdr, signerKeypair, networkPassphrase } = params;
+
+  const { alreadySigned } = await validateEnvelopeForSigning(xdr, signerKeypair.publicKey());
+
+  const { Transaction } = await import("@stellar/stellar-sdk");
+  const tx = new Transaction(xdr, networkPassphrase);
+  tx.sign(signerKeypair as any);
+
+  return { signedXdr: tx.toEnvelope().toXDR("base64"), alreadySigned };
+}
+
 /** Serializable payload for hardware/offline signing workflows (Issue #232). */
 export interface OfflineTransactionPayload {
   /** Soroban contract method name. */

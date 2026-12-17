@@ -2249,3 +2249,115 @@ fn test_list_merchants_pagination_cursor_and_integrity() {
     assert_ne!(m2_0, m2_1);
     assert_ne!(m2_1, m3_0);
 }
+
+/* ------------------------------------------------------------------ */
+/*  Issue #1407: Two-step KYC tier downgrade with 24-hour cooldown     */
+/* ------------------------------------------------------------------ */
+
+fn setup_registry_with_business_merchant() -> (Env, MerchantRegistryClient, Address, Address) {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 1_700_000_000);
+
+    let contract_id = env.register(MerchantRegistry, ());
+    let client = MerchantRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+
+    let merchant = Address::generate(&env);
+    client.register_merchant(
+        &merchant,
+        &String::from_str(&env, "ACME Corp"),
+        &String::from_str(&env, "USD"),
+        &None,
+        &None,
+        &MaybeFeeConfig::None,
+    );
+    // Elevate to Business tier so a downgrade is valid.
+    client.set_kyc_tier(&admin, &merchant, &KycTier::Business);
+
+    (env, client, admin, merchant)
+}
+
+#[test]
+fn test_propose_tier_downgrade_stores_proposal() {
+    let (env, client, admin, merchant) = setup_registry_with_business_merchant();
+
+    client.propose_tier_downgrade(&admin, &merchant, &KycTier::Unverified);
+
+    let proposal = client
+        .get_tier_downgrade_proposal(&merchant)
+        .expect("proposal should exist");
+    assert_eq!(proposal.new_tier, KycTier::Unverified);
+    assert_eq!(proposal.proposer, admin);
+    assert_eq!(
+        proposal.earliest_confirm_at,
+        proposal.proposed_at + TIER_DOWNGRADE_COOLDOWN_SECS
+    );
+    // Merchant tier should be unchanged.
+    let m = client.get_merchant(&merchant);
+    assert_eq!(m.kyc_tier, KycTier::Business);
+}
+
+#[test]
+fn test_confirm_tier_downgrade_before_cooldown_is_rejected() {
+    let (env, client, admin, merchant) = setup_registry_with_business_merchant();
+
+    client.propose_tier_downgrade(&admin, &merchant, &KycTier::Basic);
+
+    // Advance only 1 hour — cooldown is 24 hours.
+    env.ledger().with_mut(|li| li.timestamp += 3_600);
+
+    let result = client.try_confirm_tier_downgrade(&admin, &merchant);
+    assert_eq!(result, Err(Ok(MerchantError::DowngradeCooldownNotElapsed)));
+
+    // Tier should be unchanged.
+    assert_eq!(client.get_merchant(&merchant).kyc_tier, KycTier::Business);
+}
+
+#[test]
+fn test_confirm_tier_downgrade_after_cooldown_applies_new_tier() {
+    let (env, client, admin, merchant) = setup_registry_with_business_merchant();
+
+    client.propose_tier_downgrade(&admin, &merchant, &KycTier::Basic);
+
+    // Advance exactly 24 hours + 1 second.
+    env.ledger()
+        .with_mut(|li| li.timestamp += TIER_DOWNGRADE_COOLDOWN_SECS + 1);
+
+    client.confirm_tier_downgrade(&admin, &merchant);
+
+    // Tier should now be Basic.
+    assert_eq!(client.get_merchant(&merchant).kyc_tier, KycTier::Basic);
+    // Proposal should be removed.
+    assert!(client.get_tier_downgrade_proposal(&merchant).is_none());
+}
+
+#[test]
+fn test_cancel_tier_downgrade_removes_proposal() {
+    let (env, client, admin, merchant) = setup_registry_with_business_merchant();
+
+    client.propose_tier_downgrade(&admin, &merchant, &KycTier::Unverified);
+    assert!(client.get_tier_downgrade_proposal(&merchant).is_some());
+
+    client.cancel_tier_downgrade(&admin, &merchant);
+
+    assert!(client.get_tier_downgrade_proposal(&merchant).is_none());
+    // Tier unchanged.
+    assert_eq!(client.get_merchant(&merchant).kyc_tier, KycTier::Business);
+}
+
+#[test]
+fn test_propose_downgrade_to_same_or_higher_tier_is_rejected() {
+    let (env, client, admin, merchant) = setup_registry_with_business_merchant();
+
+    // Business → Business (same) must fail.
+    let r1 = client.try_propose_tier_downgrade(&admin, &merchant, &KycTier::Business);
+    assert_eq!(r1, Err(Ok(MerchantError::InvalidDowngradeTier)));
+
+    // Business-tier merchant cannot "downgrade" to Business or higher — no such tier here.
+    // Also verify Basic → Full would fail if merchant were Basic-tier.
+    client.set_kyc_tier(&admin, &merchant, &KycTier::Basic);
+    let r2 = client.try_propose_tier_downgrade(&admin, &merchant, &KycTier::Full);
+    assert_eq!(r2, Err(Ok(MerchantError::InvalidDowngradeTier)));
+}

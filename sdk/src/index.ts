@@ -27,6 +27,9 @@ import {
   OfflineSigner,
   OfflineTransactionBuilder,
   type OfflineBuilderConfig,
+  InvalidTransactionEnvelopeError,
+  offlineSign,
+  validateEnvelopeForSigning,
 } from "./offline-signer.js";
 import {
   NetworkProfileSwitcher,
@@ -3737,6 +3740,9 @@ export {
   OfflineSigner,
   OfflineTransactionBuilder,
   type OfflineBuilderConfig,
+  InvalidTransactionEnvelopeError,
+  offlineSign,
+  validateEnvelopeForSigning,
   NetworkProfileSwitcher,
   type NetworkEnvironment,
   NetworkProfiles,

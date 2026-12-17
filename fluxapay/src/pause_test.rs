@@ -328,6 +328,59 @@ fn test_pause_unpause_cycle_exposes_pause_state_fields() {
     assert_pause_state(&unpaused.creation, false, &empty, None, 0);
 }
 
+/// Issue #1408: pause_contract stores admin address and timestamp;
+/// unpause_contract retains the most-recent pause record (overwrites).
+#[test]
+fn test_pause_contract_records_admin_address_and_timestamp() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let processor_id = env.register(crate::PaymentProcessor, ());
+    let client = PaymentProcessorClient::new(&env, &processor_id);
+    let admin = Address::generate(&env);
+    client.initialize_payment_processor(&admin);
+
+    // Before any pause the global state should have no admin.
+    let before: PauseInfo = client.get_pause_info();
+    assert_eq!(before.global.admin, None);
+    assert!(!before.global.paused);
+
+    // Pause via the explicit entry point.
+    let pause_ts = 1_710_000_000u64;
+    env.ledger().set_timestamp(pause_ts);
+    let reason = String::from_str(&env, "Compliance hold");
+    client.pause_contract(&admin, &reason);
+
+    let paused: PauseInfo = client.get_pause_info();
+    assert!(paused.global.paused, "contract should be paused");
+    assert_eq!(
+        paused.global.admin,
+        Some(admin.clone()),
+        "admin address must be recorded"
+    );
+    assert_eq!(paused.global.timestamp, pause_ts, "timestamp must be recorded");
+    assert_eq!(paused.global.reason, reason);
+
+    // Unpause via the explicit entry point; previous record is overwritten.
+    let unpause_ts = pause_ts + 3_600;
+    env.ledger().set_timestamp(unpause_ts);
+    let unpause_reason = String::from_str(&env, "Hold lifted");
+    client.unpause_contract(&admin, &unpause_reason);
+
+    let unpaused: PauseInfo = client.get_pause_info();
+    assert!(!unpaused.global.paused, "contract should be unpaused");
+    assert_eq!(
+        unpaused.global.admin,
+        Some(admin.clone()),
+        "admin address should still be present after unpause"
+    );
+    assert_eq!(
+        unpaused.global.timestamp, unpause_ts,
+        "timestamp should reflect the unpause time"
+    );
+    assert_eq!(unpaused.global.reason, unpause_reason);
+}
+
 /// Issue #835: GasEstimator entry points must honour the global pause flag.
 #[test]
 fn test_gas_estimator_blocked_when_paused() {
