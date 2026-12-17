@@ -207,18 +207,43 @@ FluxaPay supports two signing algorithms for webhooks:
 - **HMAC-SHA256** (`hmac_sha256`, default): Uses a merchant-specific shared secret.
 - **Ed25519** (`ed25519`): Platform signs raw payloads with a dedicated Ed25519 keypair. Fast to verify, compact, and natively aligns with Stellar keypairs.
 
-The `X-FluxaPay-Signature` header is prefixed with the signing algorithm:
-- `sha256=<hex_signature>`
-- `ed25519=<hex_signature>`
+The `X-FluxaPay-Signature` header carries the signature in one of **three accepted formats** — the SDK's `verifyWebhookSignature` accepts all three, so a receiver that only handles `sha256=` will produce false negatives against endpoints delivered in the other formats:
+
+1. `sha256=<hex_signature>`
+2. `ed25519=<hex_signature>`
+3. Stripe-style `t=<unix_seconds>,v1=<hex_signature>`
 
 Every request includes:
 
 | Header | Description |
 |--------|-------------|
-| `X-FluxaPay-Signature` | Algorithm-prefixed signature (`sha256=...` or `ed25519=...`) |
+| `X-FluxaPay-Signature` | Signature in any of the three formats above |
 | `X-FluxaPay-Timestamp` | Unix seconds when the webhook was delivered |
 | `X-FluxaPay-Event` | Same as JSON `type` (convenience) |
 | `X-FluxaPay-Delivery` | Unique delivery attempt ID |
+
+### Which format does each signing method produce?
+
+| Endpoint signing algorithm | Header format produced | Signature is an HMAC? | Replay-protected by timestamp |
+|----------------------------|------------------------|----------------------|------------------------------|
+| `hmac_sha256` (default) | `sha256=<hex>` | Yes — HMAC-SHA256 over `${timestamp}.${rawBody}` with the merchant secret | Yes — `X-FluxaPay-Timestamp` checked against the 300-second window |
+| `hmac_sha256` with Stripe-style headers | `t=<unix>,v1=<hex>` | Yes — HMAC-SHA256 over `${t}.${rawBody}`; `t` is parsed from the header itself | Yes — the embedded `t=` value is checked against the same 300-second window |
+| `ed25519` | `ed25519=<hex>` | No — Ed25519 signature over the raw body bytes with the platform key | Yes — header timestamp checked against the 300-second window (the signature itself covers only the payload) |
+
+### Replay protection and SIGNATURE_TOLERANCE_SECONDS
+
+All three formats share one replay window. The SDK exposes it as
+`SIGNATURE_TOLERANCE_SECONDS` (`sdk/src/webhooks.ts`), set to **300 seconds**
+(5 minutes). Verification fails whenever
+`|now − signature_timestamp| > SIGNATURE_TOLERANCE_SECONDS`, where the
+signature timestamp is the `t=` value for the Stripe-style format and the
+`X-FluxaPay-Timestamp` header for the prefixed formats. The timestamp is also
+mixed into the HMAC signed payload for both HMAC formats
+(`${timestamp}.${rawBody}`), so a captured signature cannot be replayed with a
+fresh timestamp; Ed25519 signatures cover the payload only, which is why its
+timestamp check is enforced separately. Deliveries are additionally unique per
+attempt (`X-FluxaPay-Delivery`), and receivers should still deduplicate on
+`event_id` as described under [Idempotency](#idempotency).
 
 ---
 
@@ -251,6 +276,110 @@ Response:
 {
   "algorithm": "ed25519",
   "public_key": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+}
+```
+
+The platform public key may be supplied to verifiers as a Stellar `G...`
+address, a 32-byte hex string, or a PEM public key; the SDK accepts all three.
+
+---
+
+### Verifying each format without the SDK (Node.js)
+
+If you implement verification yourself instead of using
+`verifyWebhookSignature`, handle **all three** header formats. Common pitfalls
+that cause false negatives: comparing the signature after re-serializing the
+JSON body (key order/whitespace changes the bytes), forgetting the
+`${timestamp}.` prefix for HMAC, and ignoring the Stripe-style `t=,v1=` form.
+
+#### Format 1 — `sha256=<hex>`
+
+```javascript
+const crypto = require("node:crypto");
+
+function verifySha256Prefix(secret, signatureHeader, timestampHeader, rawBody) {
+  if (!signatureHeader.startsWith("sha256=")) return false;
+  const timestamp = Number(timestampHeader);
+  if (!Number.isFinite(timestamp)) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 300) return false;
+
+  const provided = Buffer.from(signatureHeader.slice("sha256=".length), "utf8");
+  const expected = Buffer.from(
+    crypto.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex"),
+    "utf8",
+  );
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+}
+```
+
+#### Format 2 — `ed25519=<hex>`
+
+```javascript
+const crypto = require("node:crypto");
+const { Keypair, StrKey } = require("@stellar/stellar-sdk");
+
+function verifyEd25519Prefix(publicKey, signatureHeader, timestampHeader, rawBody) {
+  if (!signatureHeader.startsWith("ed25519=")) return false;
+  const timestamp = Number(timestampHeader);
+  if (!Number.isFinite(timestamp)) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 300) return false;
+
+  const signature = Buffer.from(signatureHeader.slice("ed25519=".length), "hex");
+  const payload = Buffer.from(rawBody, "utf8");
+
+  // publicKey may be a Stellar G... address, 32-byte hex, or PEM.
+  if (StrKey.isValidEd25519PublicKey(publicKey)) {
+    return Keypair.fromPublicKey(publicKey).verify(payload, signature);
+  }
+  const raw = Buffer.from(publicKey, "hex");
+  if (raw.length === 32) {
+    const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw]);
+    const keyObj = crypto.createPublicKey({ key: spki, format: "der", type: "spki" });
+    return crypto.verify(null, payload, keyObj, signature);
+  }
+  const keyObj = crypto.createPublicKey(publicKey); // PEM
+  return crypto.verify(null, payload, keyObj, signature);
+}
+```
+
+#### Format 3 — Stripe-style `t=<unix>,v1=<hex>`
+
+```javascript
+const crypto = require("node:crypto");
+
+function verifyStripeStyle(secret, signatureHeader, rawBody) {
+  // Parse `t=<unix>,v1=<hex>` (order-insensitive; extra fields ignored).
+  const parts = signatureHeader.split(",").map((p) => p.trim());
+  let timestamp, signature;
+  for (const part of parts) {
+    const [key, value] = part.split("=");
+    if (key === "t") timestamp = Number(value);
+    else if (key === "v1") signature = value;
+  }
+  if (!Number.isFinite(timestamp) || !signature) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 300) return false;
+
+  const provided = Buffer.from(signature, "utf8");
+  const expected = Buffer.from(
+    crypto.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex"),
+    "utf8",
+  );
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+}
+```
+
+#### Dispatching on format
+
+```javascript
+function verifyAnyFormat(secretOrPublicKey, headers, rawBody) {
+  const sig = headers["x-fluxapay-signature"] ?? "";
+  if (sig.startsWith("ed25519=")) {
+    return verifyEd25519Prefix(secretOrPublicKey, sig, headers["x-fluxapay-timestamp"], rawBody);
+  }
+  if (sig.includes("t=") && sig.includes("v1=")) {
+    return verifyStripeStyle(secretOrPublicKey, sig, rawBody);
+  }
+  return verifySha256Prefix(secretOrPublicKey, sig, headers["x-fluxapay-timestamp"], rawBody);
 }
 ```
 
