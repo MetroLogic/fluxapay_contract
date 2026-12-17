@@ -439,3 +439,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
+
+<!-- handsoff-issue-1334 -->
+- #1334: bug: payment_state_machine allows backward state transition Confirmed → Pending — double-settlement risk
