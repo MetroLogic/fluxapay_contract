@@ -439,3 +439,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
+
+<!-- handsoff-issue-1347 -->
+- #1347: feat: add get_dispute_summary view — single call returning dispute, payment, and refund info
