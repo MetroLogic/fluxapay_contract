@@ -1,4 +1,5 @@
 import express, { type Request, type Response, type NextFunction } from "express";
+import type { Server as HttpServer } from "node:http";
 import { createHash, randomBytes } from "crypto";
 import * as dotenv from "dotenv";
 import { z } from "zod";
@@ -23,6 +24,7 @@ import {
 import { requireSEP10Auth } from "./auth/middleware";
 import { loadSEP10AuthConfig, type SEP10AuthConfig } from "./auth/config";
 import { SettlementService } from "./settlement";
+import { sseManager } from "./sse";
 
 dotenv.config();
 
@@ -73,6 +75,12 @@ export type EventReplayHandler = (
   toLedger: number,
   onProgress?: (progress: ReplayProgressUpdate) => void,
 ) => Promise<{ processed: number; stored: number; skipped_duplicates?: number; total: number }>;
+
+const webhookRetryDaemons = new WeakMap<
+  HttpServer,
+  { stop: () => void; drain: () => Promise<void> }
+>();
+const serverClosures = new WeakMap<HttpServer, Promise<void>>();
 
 async function checkSorobanRpcEndpoint(endpoint: string): Promise<boolean> {
   const controller = new AbortController();
@@ -1418,11 +1426,35 @@ export async function startServer(
     rpcReadinessCheck,
   );
   // Issue #961: automatic webhook delivery retry with exponential backoff.
-  startWebhookRetryDaemon(new WebhookStore(database.getPool()));
+  const retryDaemon = startWebhookRetryDaemon(new WebhookStore(database.getPool()));
   const server = app.listen(port, () => {
     console.log(`Indexer REST API listening on port ${port}`);
   });
+  webhookRetryDaemons.set(server, retryDaemon);
   return server;
+}
+
+export function closeServer(server: HttpServer): Promise<void> {
+  const existingClosure = serverClosures.get(server);
+  if (existingClosure) return existingClosure;
+
+  const retryDaemon = webhookRetryDaemons.get(server);
+  retryDaemon?.stop();
+  sseManager.closeAll();
+
+  const listenerClosure = new Promise<void>((resolve, reject) => {
+    if (!server.listening) {
+      resolve();
+      return;
+    }
+    server.close((error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+  const closure = listenerClosure.finally(() => retryDaemon?.drain());
+  serverClosures.set(server, closure);
+  return closure;
 }
 
 async function main(): Promise<void> {

@@ -4,7 +4,8 @@ info:
   version: 1.0.0
   description: |
     Machine-readable specification for the FluxaPay REST API.
-    Covers all `/v1/*` endpoints plus the health probe.
+    Indexer routes are checked against the registered HTTP surface in CI.
+    Operations marked `x-indexer: false` belong to other service surfaces.
 servers:
   - url: http://localhost:8080
     description: Local development server
@@ -23,9 +24,12 @@ tags:
   - name: Merchants
   - name: Subscriptions
   - name: Health
+  - name: Events
+  - name: Admin
 paths:
   /health:
     get:
+      x-indexer: true
       tags: [Health]
       summary: Service health probe
       security: []
@@ -44,6 +48,7 @@ paths:
           $ref: '#/components/responses/ServiceUnavailable'
   /v1/payments:
     get:
+      x-indexer: true
       tags: [Payments]
       summary: List payments
       parameters:
@@ -68,6 +73,7 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
     post:
+      x-indexer: false
       tags: [Payments]
       summary: Create a payment
       requestBody:
@@ -93,6 +99,7 @@ paths:
     parameters:
       - $ref: '#/components/parameters/Id'
     get:
+      x-indexer: false
       tags: [Payments]
       summary: Retrieve a payment
       responses:
@@ -108,6 +115,7 @@ paths:
           $ref: '#/components/responses/NotFound'
   /v1/payment-links:
     get:
+      x-indexer: true
       tags: [Payment Links]
       summary: List payment links
       parameters:
@@ -130,6 +138,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
+      x-indexer: false
       tags: [Payment Links]
       summary: Create a payment link
       requestBody:
@@ -151,6 +160,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /v1/invoices:
     get:
+      x-indexer: true
       tags: [Invoices]
       summary: List invoices
       parameters:
@@ -173,6 +183,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
+      x-indexer: false
       tags: [Invoices]
       summary: Create an invoice
       requestBody:
@@ -194,6 +205,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /v1/refunds:
     get:
+      x-indexer: false
       tags: [Refunds]
       summary: List refunds
       parameters:
@@ -216,6 +228,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
+      x-indexer: false
       tags: [Refunds]
       summary: Create a refund
       requestBody:
@@ -239,6 +252,7 @@ paths:
           $ref: '#/components/responses/NotFound'
   /v1/disputes:
     get:
+      x-indexer: false
       tags: [Disputes]
       summary: List disputes
       parameters:
@@ -264,6 +278,7 @@ paths:
     parameters:
       - $ref: '#/components/parameters/Id'
     get:
+      x-indexer: false
       tags: [Disputes]
       summary: Retrieve a dispute
       responses:
@@ -279,6 +294,7 @@ paths:
           $ref: '#/components/responses/NotFound'
   /v1/fx/convert:
     post:
+      x-indexer: false
       tags: [FX]
       summary: Convert between currencies
       requestBody:
@@ -302,6 +318,7 @@ paths:
           $ref: '#/components/responses/UnprocessableEntity'
   /v1/fx/rates:
     get:
+      x-indexer: false
       tags: [FX]
       summary: List exchange rates
       parameters:
@@ -333,6 +350,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /v1/webhooks:
     get:
+      x-indexer: true
       tags: [Webhooks]
       summary: List webhook endpoints
       responses:
@@ -350,6 +368,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
+      x-indexer: true
       tags: [Webhooks]
       summary: Register a webhook endpoint
       requestBody:
@@ -371,6 +390,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /v1/merchants:
     get:
+      x-indexer: false
       tags: [Merchants]
       summary: List merchants
       parameters:
@@ -393,6 +413,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
+      x-indexer: false
       tags: [Merchants]
       summary: Create a merchant
       requestBody:
@@ -414,6 +435,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
   /v1/subscriptions:
     get:
+      x-indexer: false
       tags: [Subscriptions]
       summary: List subscriptions
       parameters:
@@ -436,6 +458,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
     post:
+      x-indexer: false
       tags: [Subscriptions]
       summary: Create a subscription
       requestBody:
@@ -455,6 +478,394 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /ready:
+    get:
+      x-indexer: true
+      tags: [Health]
+      summary: Check dependency readiness
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/disputes/{id}/evidence:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Disputes]
+      summary: Retrieve dispute evidence
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+    post:
+      x-indexer: true
+      tags: [Disputes]
+      summary: Upload dispute evidence
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/settlements/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Retrieve a merchant settlement
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/auth/login:
+    post:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Authenticate with an API key
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/events/stream:
+    get:
+      x-indexer: true
+      tags: [Events]
+      summary: Stream indexed events over server-sent events
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /events/stream:
+    get:
+      x-indexer: true
+      tags: [Events]
+      summary: Stream indexed events over server-sent events (legacy alias)
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /webhooks/public-key:
+    get:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Retrieve the webhook signing public key (legacy alias)
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/webhooks/public-key:
+    get:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Retrieve the webhook signing public key
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/payment-links/{id}/view:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      x-indexer: true
+      tags: [Payment Links]
+      summary: Record a payment-link view
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/payment-links/{id}/analytics:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Payment Links]
+      summary: Retrieve payment-link analytics
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/api-keys:
+    post:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Create a merchant API key
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/api-keys/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    delete:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Revoke a merchant API key
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/settings/webhook-key/rotate:
+    post:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Rotate the merchant webhook signing key
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/settings:
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Retrieve merchant settings
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/settings/fee-recipient:
+    put:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Update the merchant fee recipient
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/settlements:
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: List merchant settlements
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /payments/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Payments]
+      summary: Retrieve an indexed payment by ID
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /merchants/{id}/payments:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: List payments for a merchant
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /merchants/{id}/disputes:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Disputes]
+      summary: List disputes for a merchant
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /refunds/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Refunds]
+      summary: Retrieve a refund by ID
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /events:
+    get:
+      x-indexer: true
+      tags: [Events]
+      summary: List indexed events
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/subscriptions/{id}/invoices:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Invoices]
+      summary: List invoices for a subscription
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/invoices/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Invoices]
+      summary: Retrieve an invoice
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+    delete:
+      x-indexer: true
+      tags: [Invoices]
+      summary: Delete an invoice
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/invoices/{id}/pdf:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Invoices]
+      summary: Download an invoice PDF
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchant/refunds:
+    get:
+      x-indexer: true
+      tags: [Refunds]
+      summary: List refunds for the authenticated merchant
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/subscriptions/metrics:
+    get:
+      x-indexer: true
+      tags: [Subscriptions]
+      summary: Retrieve subscription metrics
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/treasury/fees:
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Retrieve treasury fee configuration
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchants/leaderboard:
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Retrieve the merchant leaderboard
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /admin/replay-dlq:
+    post:
+      x-indexer: true
+      tags: [Admin]
+      summary: Replay eligible dead-letter events
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/reports/reconciliation:
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Download a reconciliation report
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/merchants/me/onboarding:
+    get:
+      x-indexer: true
+      tags: [Merchants]
+      summary: Retrieve the merchant onboarding checklist
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/webhooks/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Retrieve a webhook endpoint
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+    patch:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Update a webhook endpoint
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+    put:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Replace a webhook endpoint
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+    delete:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Delete a webhook endpoint
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/webhooks/{id}/disable:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Disable a webhook endpoint
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+    patch:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Disable a webhook endpoint
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/webhooks/{id}/rotate-secret:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Rotate a webhook endpoint signing secret
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/webhooks/{id}/rotate:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Rotate a webhook endpoint signing secret (legacy alias)
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/webhooks/test:
+    post:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: Send a test webhook delivery
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/webhooks/{id}/deliveries:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      x-indexer: true
+      tags: [Webhooks]
+      summary: List webhook delivery attempts
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /admin/replay:
+    post:
+      x-indexer: true
+      tags: [Admin]
+      summary: Replay dead-letter events
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/admin/replay:
+    post:
+      x-indexer: true
+      tags: [Admin]
+      summary: Replay dead-letter events
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
 components:
   securitySchemes:
     bearerAuth:
@@ -484,6 +895,8 @@ components:
       schema:
         type: string
   responses:
+    IndexerRouteResponse:
+      description: Route-specific success or error response.
     BadRequest:
       description: Malformed request
       content:

@@ -131,6 +131,15 @@ export class SSEManager {
     this.clients.clear();
     this.merchantConnectionCounts.clear();
   }
+
+  public closeAll(): void {
+    for (const client of this.clients.values()) {
+      clearInterval(client.pingTimer);
+      client.res.end();
+    }
+    this.clients.clear();
+    this.merchantConnectionCounts.clear();
+  }
 }
 
 export const sseManager = new SSEManager();

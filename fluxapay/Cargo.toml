@@ -3,6 +3,7 @@ name = "fluxapay"
 version = "0.0.0"
 edition = "2021"
 publish = false
+build = "build.rs"
 
 [lib]
 crate-type = ["lib", "cdylib"]
@@ -10,6 +11,7 @@ doctest = false
 
 [features]
 # Build only one contract at a time to keep each WASM under 30 KB.
+# WASM builds must select exactly one contract-* feature; native all-features tests are allowed.
 # Default builds PaymentProcessor (the primary contract).
 default = ["contract-payment-processor"]
 contract-payment-processor = []

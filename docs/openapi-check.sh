@@ -13,4 +13,7 @@ fi
 echo "Linting $SPEC with @redocly/cli..."
 npx --yes @redocly/cli@1.25.0 lint "$SPEC"
 
+echo "Checking registered indexer routes against $SPEC..."
+npm --prefix indexer run check:openapi-routes -- "$SPEC"
+
 echo "OpenAPI spec is valid."

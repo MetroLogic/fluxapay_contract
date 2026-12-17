@@ -27,6 +27,11 @@ opt-in `cargo build --no-default-features --features contract-<name>`.
 
 ## Deployable units
 
+For a WASM deployment, select exactly one `contract-*` feature. The crate's
+target-specific build guard rejects zero or multiple contract features for
+`wasm32-unknown-unknown`; native test and lint commands may still use
+`--all-features`.
+
 | Module | Feature flag | Independently deployable |
 | --- | --- | --- |
 | `payment_processor.rs` | `contract-payment-processor` (default) | yes |
@@ -95,4 +100,7 @@ Supported values for `<name>`: `payment-streaming`, `refund-manager`,
 `dex-router`, `htlc`.
 
 Each build produces exactly one contract WASM. CI should assert each artifact
-stays under the Soroban size budget so a regression is caught before deploy.
+exists, optimize it with `wasm-opt -O3`, and assert it stays under the
+repository's 100 KB WASM budget so a regression is caught before deploy. The
+CI matrix builds every feature above with defaults disabled and exactly one
+feature selected.
