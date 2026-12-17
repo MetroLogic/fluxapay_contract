@@ -205,6 +205,70 @@ v2.0 is still planned; its changes (`FeeConfig` restructuring, `FluxapayError` a
 
 ---
 
+## Contract Build & Deployment
+
+### How do I choose which contract features to compile?
+
+FluxaPay uses Cargo feature flags to compile each Soroban contract separately. This keeps every WASM binary small and avoids duplicate exported symbols at runtime.
+
+**Available feature flags** (defined in `fluxapay/Cargo.toml`):
+
+| Feature flag | Contract compiled |
+|---|---|
+| `contract-payment-processor` | `PaymentProcessor` — core payment lifecycle |
+| `contract-refund-manager` | `RefundManager` — refunds and disputes |
+| `contract-merchant-registry` | `MerchantRegistry` — merchant KYC and profiles |
+| `contract-fx-oracle` | `FXOracle` — exchange rate publishing |
+| `contract-payment-link` | `PaymentLinkManager` — reusable payment links |
+| `contract-payment-streaming` | `PaymentStreaming` — time-based payout streams |
+| `contract-gas-estimator` | `GasEstimator` — fee estimation helper |
+| `contract-dex-router` | `DexRouter` — DEX swap routing |
+
+The `default` feature enables `contract-payment-processor`. All other contracts must be compiled explicitly.
+
+**Single-contract deployment** (most common — one WASM per deploy):
+
+```bash
+# Deploy PaymentProcessor (default)
+cargo build --target wasm32-unknown-unknown --release
+
+# Deploy RefundManager
+cargo build --target wasm32-unknown-unknown --release \
+  --no-default-features --features contract-refund-manager
+
+# Deploy MerchantRegistry
+cargo build --target wasm32-unknown-unknown --release \
+  --no-default-features --features contract-merchant-registry
+
+# Deploy FX Oracle
+cargo build --target wasm32-unknown-unknown --release \
+  --no-default-features --features contract-fx-oracle
+```
+
+**Full multi-contract build** (for CI or staging):
+
+```bash
+for feature in \
+  contract-payment-processor \
+  contract-refund-manager \
+  contract-merchant-registry \
+  contract-fx-oracle \
+  contract-payment-link \
+  contract-payment-streaming \
+  contract-gas-estimator; do
+  cargo build --target wasm32-unknown-unknown --release \
+    --no-default-features --features "$feature"
+done
+```
+
+**What are "conflicting features"?**
+
+Each feature compiles exactly one contract's `#[contractimpl]` block into the WASM. Enabling two features together (e.g. `contract-payment-processor` and `contract-refund-manager`) will produce duplicate exported function names and cause a linker or runtime error. The CI `wasm-size-check` job builds each feature in isolation to catch this — see the check in `.github/workflows/ci.yml` (#1269).
+
+For more details see [docs/feature-flags.md](feature-flags.md) and [docs/WASM_OPTIMIZATION.md](WASM_OPTIMIZATION.md).
+
+---
+
 ## Error Codes
 
 ### Where can I find the full error code list?

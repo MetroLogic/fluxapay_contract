@@ -32,6 +32,22 @@ source .env        # bash/zsh
 set -a; source .env; set +a  # sh
 ```
 
+### Multi-Contract Environment Variables
+
+FluxaPay deploys four independent contracts. `.env.example` defines a canonical variable for each:
+
+| Variable | Contract |
+|---|---|
+| `PAYMENT_PROCESSOR_CONTRACT_ID` | PaymentProcessor |
+| `REFUND_MANAGER_CONTRACT_ID` | RefundManager |
+| `MERCHANT_REGISTRY_CONTRACT_ID` | MerchantRegistry |
+| `FX_ORACLE_CONTRACT_ID` | FX Oracle |
+| `PAYMENT_LINK_MANAGER_CONTRACT_ID` | PaymentLinkManager |
+
+> **Legacy aliases:** `.env.example` also exports short aliases (`PAYMENT_PROCESSOR_ID`, `MERCHANT_REGISTRY_ID`, `FX_ORACLE_ID`, `REFUND_MANAGER_ID`) for backward compatibility with older tooling. New setups should prefer the canonical `*_CONTRACT_ID` names. The examples in this guide use the short aliases which are equivalent.
+>
+> See the [indexer README](../indexer/README.md) for how the indexer consumes these variables in a multi-contract deployment.
+
 ### Verify Network Configuration
 
 ```bash
