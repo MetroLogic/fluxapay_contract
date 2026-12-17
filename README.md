@@ -442,3 +442,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1314 -->
 - #1314: fix: subscription.rs uses Ok() instead of Ok(()) in multiple return sites
+
+<!-- handsoff-issue-1315 -->
+- #1315: fix: subscription.rs uses undefined symbol GRACE_CANCHL in event publish
