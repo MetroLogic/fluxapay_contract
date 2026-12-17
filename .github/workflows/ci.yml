@@ -275,6 +275,133 @@ jobs:
         working-directory: sdk/python
         run: pytest --cov=fluxapay --cov-report=term-missing --cov-fail-under=90
 
+  openapi-route-parity:
+    name: OpenAPI Route Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install indexer dependencies
+        working-directory: indexer
+        run: npm ci
+
+      - name: Lint OpenAPI and check route parity
+        run: bash docs/openapi-check.sh
+
+      - name: Test route checker
+        working-directory: indexer
+        run: node --test test/check-openapi-routes.test.js
+
+  wasm-feature-matrix:
+    name: WASM (${{ matrix.feature }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [format, lint]
+    strategy:
+      fail-fast: false
+      matrix:
+        feature:
+          - payment-processor
+          - payment-streaming
+          - refund-manager
+          - gas-estimator
+          - fx-oracle
+          - merchant-registry
+          - payment-link
+          - dex-router
+          - htlc
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+        with:
+          toolchain: 1.94.1
+          targets: wasm32-unknown-unknown
+
+      - name: Build isolated contract WASM
+        run: |
+          cargo build --manifest-path fluxapay/Cargo.toml \
+            --target wasm32-unknown-unknown --release --no-default-features \
+            --features contract-${{ matrix.feature }}
+
+      - name: Install WASM optimizer
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+
+      - name: Verify artifact and enforce size budget
+        env:
+          FEATURE: ${{ matrix.feature }}
+        run: |
+          wasm="target/wasm32-unknown-unknown/release/fluxapay.wasm"
+          if [ ! -f "$wasm" ]; then
+            echo "::error::contract-${FEATURE} build did not produce $wasm"
+            exit 1
+          fi
+          optimized_wasm="target/wasm32-unknown-unknown/release/fluxapay.optimized.wasm"
+          wasm-opt -O3 "$wasm" -o "$optimized_wasm"
+          if [ ! -f "$optimized_wasm" ]; then
+            echo "::error::contract-${FEATURE} optimization did not produce $optimized_wasm"
+            exit 1
+          fi
+          size=$(wc -c < "$optimized_wasm" | tr -d ' ')
+          budget=$((MAX_WASM_SIZE_KB * 1024))
+          echo "contract-${FEATURE} optimized WASM: ${size} bytes (budget: ${budget} bytes)"
+          if [ "$size" -gt "$budget" ]; then
+            echo "::error::contract-${FEATURE} optimized WASM exceeds the ${MAX_WASM_SIZE_KB} KB size budget (${size} bytes)"
+            exit 1
+          fi
+
+  wasm-multiple-features-guard:
+    name: Reject Multiple WASM Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [format]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+        with:
+          toolchain: 1.94.1
+          targets: wasm32-unknown-unknown
+
+      - name: Verify multi-contract WASM build is rejected
+        run: |
+          if cargo build --manifest-path fluxapay/Cargo.toml \
+            --target wasm32-unknown-unknown --release --no-default-features \
+            --features contract-payment-processor,contract-refund-manager > build.log 2>&1; then
+            cat build.log
+            echo "::error::WASM build unexpectedly accepted multiple contract features"
+            exit 1
+          fi
+          if ! grep -Fq "WASM builds require exactly one contract-* feature" build.log; then
+            cat build.log
+            echo "::error::Multi-feature build failed without the expected diagnostic"
+            exit 1
+          fi
+          echo "Multi-feature WASM build was rejected with the expected diagnostic."
+          if cargo build --manifest-path fluxapay/Cargo.toml \
+            --target wasm32-unknown-unknown --release --no-default-features > build.log 2>&1; then
+            cat build.log
+            echo "::error::WASM build unexpectedly accepted zero contract features"
+            exit 1
+          fi
+          if ! grep -Fq "WASM builds require exactly one contract-* feature" build.log; then
+            cat build.log
+            echo "::error::Zero-feature build failed without the expected diagnostic"
+            exit 1
+          fi
+          echo "Zero-feature WASM build was rejected with the expected diagnostic."
+
   # Job 3: Build the contract
   build:
     name: Build Contract
@@ -347,6 +474,9 @@ jobs:
       - cargo-audit
       - migration-rollback
       - python-sdk-tests
+      - openapi-route-parity
+      - wasm-feature-matrix
+      - wasm-multiple-features-guard
       - build
     steps:
       - name: Verify all CI jobs passed

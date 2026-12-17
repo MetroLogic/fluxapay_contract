@@ -8,7 +8,9 @@ import { SorobanRpc as rpc, scValToNative } from "stellar-sdk";
 import { Database } from "./database";
 import { ContractEvent, AnyEvent, StreamEvent } from "./types";
 import { AnchorWithdrawPayload, SettlementService } from "./settlement";
-import { startServer } from "./server";
+import { closeServer, startServer } from "./server";
+import type { Server as HttpServer } from "node:http";
+import { createGracefulShutdown } from "./shutdown";
 import { sseManager } from "./sse";
 import {
   buildEnvelope,
@@ -205,6 +207,16 @@ export class EventSubscriber {
   private pollTimer: NodeJS.Timeout | null = null;
   private dlqRetryTimer: NodeJS.Timeout | null = null;
   private replayWebhookDispatcher?: ReplayWebhookDispatcher;
+  private httpServer: HttpServer | null = null;
+  private shuttingDown = false;
+  private activeTasks = new Set<Promise<void>>();
+  private readonly shutdownPath: () => Promise<void>;
+  private readonly signalHandler = () => {
+    void this.shutdown().catch((error) => {
+      console.error("Error during graceful shutdown:", error);
+      process.exitCode = 1;
+    });
+  };
 
   constructor(
     config: EventSubscriptionConfig,
@@ -233,6 +245,32 @@ export class EventSubscriber {
         dependencies.webhookFetch,
       );
     }
+
+    this.shutdownPath = createGracefulShutdown({
+      stopTimers: () => {
+        this.shuttingDown = true;
+        console.log("Shutting down event subscriber...");
+        if (this.pollTimer) clearInterval(this.pollTimer);
+        if (this.dlqRetryTimer) clearInterval(this.dlqRetryTimer);
+        this.pollTimer = null;
+        this.dlqRetryTimer = null;
+      },
+      closeServer: async () => {
+        const httpServer = this.httpServer;
+        if (httpServer) await closeServer(httpServer);
+      },
+      drain: async () => {
+        await Promise.all(this.activeTasks);
+      },
+      closeDatabase: async () => {
+        try {
+          await this.database.close();
+        } finally {
+          process.off("SIGINT", this.signalHandler);
+          process.off("SIGTERM", this.signalHandler);
+        }
+      },
+    });
   }
 
   async initialize(): Promise<void> {
@@ -240,31 +278,39 @@ export class EventSubscriber {
     console.log(`Event subscriber initialized with ${this.config.contractIds.length} contract ID(s): ${this.config.contractIds.join(", ")}`);
   }
 
-  async start(): Promise<void> {
+  getDatabase(): Database {
+    return this.database;
+  }
+
+  async start(httpServer?: HttpServer): Promise<void> {
+    if (this.pollTimer || this.dlqRetryTimer || this.shuttingDown) return;
     console.log(`Starting event subscription from ledger ${this.currentLedger}`);
+    this.httpServer = httpServer ?? null;
 
     // Main subscription loop
-    this.pollTimer = setInterval(async () => {
-      try {
-        await this.pollEvents();
-      } catch (error) {
-        console.error("Error polling events:", error);
-      }
+    this.pollTimer = setInterval(() => {
+      this.runBackgroundTask(() => this.pollEvents(), "Error polling events:");
     }, this.config.pollInterval);
 
     // Auto-retry DLQ loop
-    this.dlqRetryTimer = setInterval(async () => {
-      try {
-        await this.retryDLQEvents(false);
-      } catch (error) {
-        console.error("Error retrying DLQ events:", error);
-      }
+    this.dlqRetryTimer = setInterval(() => {
+      this.runBackgroundTask(() => this.retryDLQEvents(false), "Error retrying DLQ events:");
     }, this.config.dlqRetryIntervalMs);
 
-    // Graceful shutdown
-    process.on("SIGINT", async () => {
-      await this.shutdown();
-    });
+    process.on("SIGINT", this.signalHandler);
+    process.on("SIGTERM", this.signalHandler);
+  }
+
+  private runBackgroundTask(task: () => Promise<unknown>, message: string): void {
+    if (this.shuttingDown) return;
+    let activeTask: Promise<void>;
+    activeTask = task()
+      .then(() => undefined)
+      .catch((error) => {
+        console.error(message, error);
+      })
+      .finally(() => this.activeTasks.delete(activeTask));
+    this.activeTasks.add(activeTask);
   }
 
   async pollEvents(): Promise<void> {
@@ -857,11 +903,8 @@ export class EventSubscriber {
     };
   }
 
-  async shutdown(): Promise<void> {
-    console.log("Shutting down event subscriber...");
-    if (this.pollTimer) clearInterval(this.pollTimer);
-    if (this.dlqRetryTimer) clearInterval(this.dlqRetryTimer);
-    await this.database.close();
+  shutdown(): Promise<void> {
+    return this.shutdownPath();
   }
 }
 
@@ -869,16 +912,15 @@ async function main(): Promise<void> {
   const config = loadConfigFromEnv();
   const subscriber = new EventSubscriber(config);
   await subscriber.initialize();
-  await subscriber.start();
 
   // Start REST API Server alongside subscriber
-  const database = (subscriber as any).database;
-  await startServer(
-    database,
+  const httpServer = await startServer(
+    subscriber.getDatabase(),
     config.apiPort,
     () => subscriber.retryDLQEvents(true),
     (from, to, onProgress) => subscriber.replayLedgerRange(from, to, onProgress),
   );
+  await subscriber.start(httpServer);
 }
 
 if (require.main === module) {

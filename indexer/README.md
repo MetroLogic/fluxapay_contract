@@ -86,4 +86,16 @@ Keepalive pings (`event: ping`) are dispatched every 30 seconds.
    npm test
    ```
 
+## Updating the API specification
+
+When adding, removing, or changing an HTTP route in `src/server.ts` or
+`src/webhooks/routes.ts`, update the matching path and method in
+`docs/openapi.yaml`. Operations owned by other services in the shared spec
+must be marked `x-indexer: false`; unmarked operations participate in indexer
+parity. If routes are added in another registrar file, include it in
+`scripts/check-openapi-routes.js`. After installing indexer dependencies with
+`npm ci` from this directory, validate the route/method parity with
+`npm run check:openapi-routes`. From the repository root, run
+`bash docs/openapi-check.sh` to check parity and lint the OpenAPI document.
+
 See [`README_SERVICE.md`](./README_SERVICE.md) for full configuration, API endpoint documentation, DLQ operations, and multi-contract routing details.

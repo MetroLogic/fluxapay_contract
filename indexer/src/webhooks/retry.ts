@@ -30,6 +30,7 @@ export function computeBackoffDelayMs(attempt: number): number | null {
 
 export interface RetryJobHandle {
   stop: () => void;
+  drain: () => Promise<void>;
   runOnce: () => Promise<void>;
 }
 
@@ -128,13 +129,23 @@ export function startWebhookRetryDaemon(
     }
   };
 
-  const timer = setInterval(
-    () =>
-      void runOnce().catch((e) =>
-        logger.error(`[webhooks] retry sweep failed: ${e instanceof Error ? e.message : String(e)}`),
-      ),
-    intervalMs,
-  );
+  const activeRuns = new Set<Promise<void>>();
+  const runScheduled = () => {
+    let activeRun: Promise<void>;
+    activeRun = runOnce()
+      .catch((e) => {
+        logger.error(`[webhooks] retry sweep failed: ${e instanceof Error ? e.message : String(e)}`);
+      })
+      .finally(() => activeRuns.delete(activeRun));
+    activeRuns.add(activeRun);
+  };
+  const timer = setInterval(runScheduled, intervalMs);
   timer.unref?.();
-  return { stop: () => clearInterval(timer), runOnce };
+  return {
+    stop: () => clearInterval(timer),
+    drain: async () => {
+      await Promise.all(activeRuns);
+    },
+    runOnce,
+  };
 }
