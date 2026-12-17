@@ -20,3 +20,5 @@ pub use types::*;
 
 #[cfg(test)]
 mod subscription_lifecycle_test;
+#[cfg(test)]
+mod stream_vesting_test;
