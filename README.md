@@ -439,3 +439,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
+
+<!-- handsoff-issue-1317 -->
+- #1317: fix: auth_test.rs, integration_test.rs, and merchant_registry_test.rs pass 5 args to register_merchant which now takes 6
