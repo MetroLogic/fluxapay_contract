@@ -445,3 +445,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1315 -->
 - #1315: fix: subscription.rs uses undefined symbol GRACE_CANCHL in event publish
+
+<!-- handsoff-issue-1316 -->
+- #1316: fix: subscription.rs MIN_DUNNING_BACKOFF_SECS uses a comma as a thousands separator instead of underscore
