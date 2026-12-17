@@ -825,6 +825,88 @@ fn test_get_payment_disputes() {
     assert_eq!(second_page.get(0).unwrap().dispute_id, dispute_id2);
 }
 
+/// Issue #1403: `get_all_disputes` paginates straight off the append-only
+/// dispute index. With 50 disputes and pages of 10, every page returns exactly
+/// the IDs created in that window, in creation order, with no overlap or gaps.
+#[test]
+fn test_get_all_disputes_paginates_50_disputes_in_creation_order() {
+    extern crate std;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (admin, payment_client, refund_client) = setup_contracts(&env);
+    let merchant = Address::generate(&env);
+    let oracle = Address::generate(&env);
+    payment_client.grant_role(&admin, &Symbol::new(&env, "MERCHANT"), &merchant);
+    payment_client.grant_role(&admin, &Symbol::new(&env, "ORACLE"), &oracle);
+    // Lift the default per-payer (5) and hourly caps so 50 disputes fit.
+    refund_client.set_dispute_rate_limits(&admin, &100u32, &1000u32);
+
+    let token_address = env.as_contract(&refund_client.address, || {
+        env.storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::UsdcToken)
+            .unwrap()
+    });
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+    let bond = refund_client.get_dispute_bond_amount();
+    token_admin_client.mint(&merchant, &(bond * 50));
+
+    let amount = 300i128;
+    let mut created = vec![&env];
+    for i in 0..50u32 {
+        let customer = Address::generate(&env);
+        token_admin_client.mint(&customer, &bond);
+        let payment_id = String::from_str(&env, &std::format!("payment_page_{}", i));
+
+        payment_client.create_payment(&create_payment_args(&env, &payment_id, &merchant, amount));
+        payment_client.verify_payment(
+            &oracle,
+            &payment_id,
+            &BytesN::from_array(&env, &[3u8; 32]),
+            &customer,
+            &amount,
+            &None::<u64>,
+        );
+        refund_client.register_payment(&payment_id, &merchant, &amount, &Symbol::new(&env, "USDC"));
+
+        let dispute_id = refund_client.create_dispute(
+            &payment_id,
+            &amount,
+            &String::from_str(&env, "Item not received"),
+            &String::from_str(&env, "No evidence provided"),
+            &customer,
+            &vec![&env],
+        );
+        created.push_back(dispute_id);
+    }
+    assert_eq!(created.len(), 50);
+
+    // Five pages of ten, each holding exactly the IDs created in that window.
+    for page in 0..5u32 {
+        let offset = page * 10;
+        let results = refund_client.get_all_disputes(&offset, &10u32);
+        assert_eq!(results.len(), 10, "page {} has wrong size", page);
+        for j in 0..10u32 {
+            assert_eq!(
+                results.get(j).unwrap().dispute_id,
+                created.get(offset + j).unwrap(),
+                "page {} slot {} out of order",
+                page,
+                j
+            );
+        }
+    }
+
+    // A window straddling the end is truncated; one past the end is empty.
+    let tail = refund_client.get_all_disputes(&45u32, &10u32);
+    assert_eq!(tail.len(), 5);
+    assert_eq!(tail.get(4).unwrap().dispute_id, created.get(49).unwrap());
+    assert_eq!(refund_client.get_all_disputes(&50u32, &10u32).len(), 0);
+    assert_eq!(refund_client.get_all_disputes(&0u32, &0u32).len(), 0);
+}
+
 /// Issue #575: Filter payment disputes by DisputeStatus.
 #[test]
 fn test_get_payment_disputes_by_status() {

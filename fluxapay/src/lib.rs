@@ -4313,6 +4313,18 @@ pub use merchant_registry::{
     }
 
     /// Get all disputes with pagination in creation order.
+    ///
+    /// Issue #1403: pagination is index-based. `DataKey::DisputeIndex` is an
+    /// append-only `Vec<String>` of dispute IDs, so insertion order *is*
+    /// creation order and no in-contract sort is needed. `offset`/`limit` are
+    /// applied directly to the index and only the dispute records inside the
+    /// requested window are loaded, so the per-call cost is O(limit) dispute
+    /// reads plus one read of the ID index, regardless of how many disputes
+    /// exist. An `offset` past the end returns an empty Vec.
+    ///
+    /// Ordering by any other field (e.g. `created_at`, status, amount) is an
+    /// off-chain responsibility: the indexer already stores dispute
+    /// timestamps and should sort there rather than in contract.
     pub fn get_all_disputes(env: Env, offset: u32, limit: u32) -> Vec<Dispute> {
         let dispute_ids: Vec<String> = env
             .storage()
