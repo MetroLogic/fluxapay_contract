@@ -1,8 +1,18 @@
 /**
  * Issue #1154: structured request logging middleware.
+ * Issue #1381: UUID v4 request ID generation, x-request-id response header,
+ *              and req.id attachment for downstream correlation.
  *
  * Logs method, path, status, latency (ms), and merchant id (when the request
  * carries a valid bearer token) in a parseable JSON format.
+ *
+ * Every incoming request gets a UUID v4 request ID:
+ *   - If the client sends an x-request-id header its value is used as-is.
+ *   - Otherwise a fresh UUID v4 is generated.
+ * The resolved ID is:
+ *   - Attached to req.id so downstream handlers can read it.
+ *   - Echoed in the x-request-id response header.
+ *   - Included in every log line as the requestId field.
  *
  * Log level is controlled by the LOG_LEVEL environment variable:
  *   silent  — no output
@@ -16,7 +26,18 @@
  */
 
 import { Request, Response, NextFunction } from "express";
-import { createHmac } from "crypto";
+import { createHmac, randomUUID } from "crypto";
+
+// Augment the Express Request type so req.id is accessible without casts.
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      /** UUID v4 request correlation ID, set by requestLogger middleware. */
+      id?: string;
+    }
+  }
+}
 
 export type LogLevel = "silent" | "error" | "warn" | "info" | "debug";
 
@@ -49,7 +70,10 @@ export interface RequestLogEntry {
   merchant_id: string | null;
   req_size: number | null;
   res_size: number | null;
+  /** Correlation ID echoed from the x-request-id header or auto-generated. */
   request_id: string | null;
+  /** Alias for request_id — included for issue #1381 field-name compatibility. */
+  requestId: string | null;
 }
 
 const LEVEL_RANK: Record<LogLevel, number> = {
@@ -111,6 +135,14 @@ export function requestLogger(opts: RequestLoggerOptions = {}) {
     next: NextFunction,
   ): void {
     const startAt = process.hrtime.bigint();
+
+    // Issue #1381: resolve or generate a UUID v4 request correlation ID.
+    const incomingId = req.header("x-request-id");
+    const requestId: string = (incomingId && incomingId.trim()) ? incomingId.trim() : randomUUID();
+    // Attach to req so downstream handlers can read it.
+    req.id = requestId;
+    // Echo in every response so callers can correlate without looking at logs.
+    res.setHeader("x-request-id", requestId);
 
     // Capture response body size via the write interception.
     let resSize = 0;
@@ -176,7 +208,8 @@ export function requestLogger(opts: RequestLoggerOptions = {}) {
         merchant_id: merchantId,
         req_size: reqSize,
         res_size: minLevel === "debug" ? resSize : null,
-        request_id: (req.header("x-request-id") ?? null) as string | null,
+        request_id: requestId,
+        requestId,
       };
 
       write(JSON.stringify(entry));
