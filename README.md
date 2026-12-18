@@ -440,6 +440,14 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
 
+<!-- handsoff-issue-1317 -->
+- #1317: fix: auth_test.rs, integration_test.rs, and merchant_registry_test.rs pass 5 args to register_merchant which now takes 6
+
+<!-- handsoff-issue-1318 -->
+- #1318: fix: payment_link_test.rs passes 8 args to create_link which now takes 9
+
+<!-- handsoff-issue-1319 -->
+- #1319: fix: test.rs calls create_stream/get_stream/batch_withdraw_to with outdated signatures
 <!-- handsoff-issue-1350 -->
 - #1350: test: add FX oracle rate deviation boundary tests — limit enforcement and warning event emission
 <!-- handsoff-issue-1339 -->
