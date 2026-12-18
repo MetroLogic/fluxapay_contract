@@ -103,6 +103,33 @@ async function checkSorobanRpcEndpoint(endpoint: string): Promise<boolean> {
   }
 }
 
+async function getSorobanLatestLedger(endpoint: string): Promise<number | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3_000);
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getLatestLedger" }),
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    const body = (await response.json()) as { result?: { sequence?: unknown } };
+    const seq = Number((body as any)?.result?.sequence);
+    return Number.isFinite(seq) ? seq : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getHealthMaxLedgerLag(): number {
+  const raw = Number(process.env.HEALTH_MAX_LEDGER_LAG ?? "100");
+  return Number.isFinite(raw) && raw >= 0 ? raw : 100;
+}
+
+
 function asInteger(value: unknown): bigint {
   const parsed = BigInt(String(value ?? 0));
   return parsed;
@@ -546,6 +573,47 @@ export function createServer(
       rate: formatFixed(cached.rate, 2),
       rate_age_secs: rateAgeSecs,
       stale,
+    });
+  });
+
+  // Issue #1361: health endpoint for load balancers / liveness probes (no auth).
+  app.get("/health", async (_req: Request, res: Response) => {
+    const dbHealth = await database.checkHealth();
+    const maxLag = getHealthMaxLedgerLag();
+    const rpcUrl = process.env.SOROBAN_RPC_URL;
+
+    let ledgerLag: number | null = null;
+    let tipLedger: number | null = null;
+    let indexedLedger: number | null = null;
+
+    if (dbHealth.healthy) {
+      indexedLedger = await database.getMaxIndexedLedger();
+      if (rpcUrl) {
+        tipLedger = await getSorobanLatestLedger(rpcUrl);
+      }
+      if (indexedLedger !== null && tipLedger !== null) {
+        ledgerLag = Math.max(0, tipLedger - indexedLedger);
+      }
+    }
+
+    const lagTooHigh = ledgerLag !== null && ledgerLag > maxLag;
+    const healthy = dbHealth.healthy && !lagTooHigh;
+
+    if (!healthy) {
+      res.status(503).json({
+        status: "unhealthy",
+        db: dbHealth.healthy ? "connected" : "disconnected",
+        ledger_lag: ledgerLag,
+        ...(dbHealth.details ? { details: dbHealth.details } : {}),
+        ...(lagTooHigh ? { max_ledger_lag: maxLag } : {}),
+      });
+      return;
+    }
+
+    res.status(200).json({
+      status: "ok",
+      db: "connected",
+      ledger_lag: ledgerLag ?? 0,
     });
   });
 
@@ -1128,11 +1196,13 @@ export function createServer(
     }
   });
 
-  app.get("/events", requireScope("read:analytics"), async (req: Request, res: Response, next: NextFunction) => {
+  const listEventsHandler = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const type = req.query.type ? (req.query.type as string) : undefined;
       const fromLedger = req.query.from ? parseInt(req.query.from as string, 10) : undefined;
       const toLedger = req.query.to ? parseInt(req.query.to as string, 10) : undefined;
+      const limitRaw = req.query.limit !== undefined ? parseInt(req.query.limit as string, 10) : 50;
+      const cursorRaw = req.query.cursor ? String(req.query.cursor) : undefined;
 
       if (fromLedger !== undefined && isNaN(fromLedger)) {
         res.status(400).json({ error: "Invalid 'from' ledger parameter" });
@@ -1142,13 +1212,32 @@ export function createServer(
         res.status(400).json({ error: "Invalid 'to' ledger parameter" });
         return;
       }
+      if (!Number.isFinite(limitRaw) || limitRaw < 1 || limitRaw > 200) {
+        res.status(400).json({ error: "Invalid limit (expected 1-200)" });
+        return;
+      }
+      let cursorId: number | undefined;
+      if (cursorRaw !== undefined) {
+        const parsed = Number(cursorRaw);
+        if (!Number.isFinite(parsed) || parsed < 0 || !Number.isInteger(parsed)) {
+          res.status(400).json({ error: "Invalid cursor" });
+          return;
+        }
+        cursorId = parsed;
+      }
 
-      const events = await database.getEventsFiltered(type, fromLedger, toLedger);
-      res.status(200).json({ events });
+      const result = await database.getEventsFiltered(type, fromLedger, toLedger, {
+        limit: limitRaw,
+        cursorId,
+      });
+      res.status(200).json({ events: result.events, next_cursor: result.next_cursor });
     } catch (error) {
       next(error);
     }
-  });
+  };
+
+  app.get("/events", requireScope("read:analytics"), listEventsHandler);
+  app.get("/v1/events", requireScope("read:analytics"), listEventsHandler);
 
   // ------------------------------------------------------------------ Issue #1067: Invoice lifecycle routes
 

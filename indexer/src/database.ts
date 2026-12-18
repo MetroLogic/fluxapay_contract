@@ -1303,7 +1303,8 @@ export class Database implements SettlementStore {
     type?: string,
     fromLedger?: number,
     toLedger?: number,
-  ): Promise<unknown[]> {
+    options?: { limit?: number; cursorId?: number },
+  ): Promise<{ events: unknown[]; next_cursor: string | null }> {
     const conditions = [];
     if (type) {
       conditions.push(
@@ -1319,8 +1320,12 @@ export class Database implements SettlementStore {
     if (toLedger !== undefined && !isNaN(toLedger)) {
       conditions.push(lte(contractEvents.ledger, toLedger));
     }
+    if (options?.cursorId !== undefined && Number.isFinite(options.cursorId)) {
+      conditions.push(sql`${contractEvents.id} < ${options.cursorId}`);
+    }
 
-    return this.db
+    const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
+    const rows = await this.db
       .select({
         id: contractEvents.id,
         event_id: contractEvents.eventId,
@@ -1335,7 +1340,13 @@ export class Database implements SettlementStore {
       .from(contractEvents)
       .where(conditions.length ? and(...conditions) : undefined)
       .orderBy(desc(contractEvents.ledger), desc(contractEvents.id))
-      .limit(100);
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const events = hasMore ? rows.slice(0, limit) : rows;
+    const last = events[events.length - 1] as any;
+    const next_cursor = hasMore && last?.id !== undefined && last?.id !== null ? String(last.id) : null;
+    return { events, next_cursor };
   }
 
   async checkHealth(): Promise<{ healthy: boolean; database: string; details?: string }> {
@@ -1349,6 +1360,16 @@ export class Database implements SettlementStore {
         details: error.message || String(error),
       };
     }
+  }
+
+  async getMaxIndexedLedger(): Promise<number | null> {
+    const rows = await this.db
+      .select({ maxLedger: sql<number | null>`MAX(${contractEvents.ledger})` })
+      .from(contractEvents);
+    const value = (rows[0] as any)?.maxLedger;
+    if (value === null || value === undefined) return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
   }
 
   async getAdminStats(): Promise<Record<string, number>> {
