@@ -27,6 +27,11 @@ Report security issues privately via GitHub's **Private Vulnerability Reporting*
 > The previous `security@fluxapay.com` email address is **no longer valid** — the domain has a null MX record and does not accept mail. Please do not send reports to that address. GitHub Private Vulnerability Reporting is the only supported private disclosure channel.
 
 If the "Report a vulnerability" button is not visible on the Security tab, private vulnerability reporting has not yet been enabled for the repository; in that case, please open a public issue **without any vulnerability details** asking maintainers to enable it, and submit the full report privately once the channel is available.
+| **GitHub Private Vulnerability Reporting** | [Report a vulnerability privately](../../security/advisories/new) — preferred channel |
+| **GitHub Security Advisories** | [Submit via GitHub Security Advisories](../../security/advisories/new) |
+
+> [!NOTE]
+> GitHub Private Vulnerability Reporting must be enabled for this repository (Settings → Code security → Private vulnerability reporting). If the link above is unavailable, please open a minimal, non-sensitive issue asking maintainers to enable it — do **not** include vulnerability details in that issue.
 
 To help us triage quickly, please include:
 
@@ -37,6 +42,7 @@ To help us triage quickly, please include:
 - Any suggested mitigations or patches you have already identified.
 
 We do **not** require a PGP-encrypted submission; GitHub Security Advisories provide a private, encrypted channel for your report.
+We do **not** require a PGP-encrypted submission. If you prefer to encrypt your report, please indicate this in your private GitHub advisory and we will coordinate a key exchange through that private channel.
 
 ---
 
@@ -139,3 +145,17 @@ The following are **not eligible** for rewards or coordinated disclosure:
 - Stellar / Soroban platform vulnerabilities (report to Stellar Devel
 
 /* … truncated 674 chars — edit only what you need near the top … */
+- Stellar / Soroban platform vulnerabilities (report to Stellar Development Foundation)
+- Front-end web applications, dashboards, or off-chain APIs
+- TypeScript SDK (`sdk/`) — unless the issue causes an on-chain security impact
+- Off-chain indexer (`indexer/`)
+- Third-party DEX protocol internals (only the DexRouter interface to them is in scope)
+- Infrastructure, CI/CD scripts, and deployment automation (except where they affect on-chain security assumptions)
+- Economic / game-theoretic analysis of fee parameters (unless directly exploitable on-chain)
+- Issues already listed in a public GitHub issue or known limitation in documentation
+- Vulnerabilities requiring physical access to a developer's machine
+- Social engineering attacks
+
+
+
+/* … truncated 5308 chars — edit only what you need near the top … */
