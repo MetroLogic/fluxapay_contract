@@ -47,6 +47,7 @@ export {
   parseWebhookSignatureHeader,
   type ParsedWebhookSignature,
 } from "./webhooks.js";
+export type { ContractHealth } from "./types.js";
 import { FxOracleClient } from "./contracts/fx-oracle.js";
 import {
   MerchantRegistryClient,
@@ -87,6 +88,7 @@ import {
   type PaymentReceipt,
 } from "./receipt.js";
 import { FluxapayError, ERROR_CONSTRUCTOR_MAP } from "./errors.js";
+import type { ContractHealth } from "./types.js";
 
 
 export {
@@ -3101,17 +3103,20 @@ export class FluxapayClient {
    * @returns ContractHealth with version, pause state, treasury balance, and config flags.
    * @throws {FluxapayError} If the contract operation fails or returns an error.
    */
-  async getContractHealth(): Promise<{
-    version: string;
-    is_paused: boolean;
-    is_creation_paused: boolean;
-    treasury_balance: bigint;
-    active_payment_count: number;
-    fx_oracle_configured: boolean;
-    merchant_registry_configured: boolean;
-  }> {
+  async getContractHealth(): Promise<ContractHealth> {
     const raw = await (this.contract as any).get_contract_health({});
-    return raw.result;
+    const result = raw?.result ?? raw;
+    return {
+      version: String(result.version),
+      isPaused: Boolean(result.isPaused ?? result.is_paused),
+      isCreationPaused: Boolean(result.isCreationPaused ?? result.is_creation_paused),
+      treasuryBalance: BigInt(result.treasuryBalance ?? result.treasury_balance ?? 0),
+      activePaymentCount: Number(result.activePaymentCount ?? result.active_payment_count ?? 0),
+      fxOracleConfigured: Boolean(result.fxOracleConfigured ?? result.fx_oracle_configured),
+      merchantRegistryConfigured: Boolean(
+        result.merchantRegistryConfigured ?? result.merchant_registry_configured,
+      ),
+    };
   }
 
   /**
