@@ -1195,11 +1195,13 @@ export function createServer(
     }
   });
 
-  app.get("/events", requireScope("read:analytics"), async (req: Request, res: Response, next: NextFunction) => {
+  const listEventsHandler = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const type = req.query.type ? (req.query.type as string) : undefined;
       const fromLedger = req.query.from ? parseInt(req.query.from as string, 10) : undefined;
       const toLedger = req.query.to ? parseInt(req.query.to as string, 10) : undefined;
+      const limitRaw = req.query.limit !== undefined ? parseInt(req.query.limit as string, 10) : 50;
+      const cursorRaw = req.query.cursor ? String(req.query.cursor) : undefined;
 
       if (fromLedger !== undefined && isNaN(fromLedger)) {
         res.status(400).json({ error: "Invalid 'from' ledger parameter" });
@@ -1209,13 +1211,32 @@ export function createServer(
         res.status(400).json({ error: "Invalid 'to' ledger parameter" });
         return;
       }
+      if (!Number.isFinite(limitRaw) || limitRaw < 1 || limitRaw > 200) {
+        res.status(400).json({ error: "Invalid limit (expected 1-200)" });
+        return;
+      }
+      let cursorId: number | undefined;
+      if (cursorRaw !== undefined) {
+        const parsed = Number(cursorRaw);
+        if (!Number.isFinite(parsed) || parsed < 0 || !Number.isInteger(parsed)) {
+          res.status(400).json({ error: "Invalid cursor" });
+          return;
+        }
+        cursorId = parsed;
+      }
 
-      const events = await database.getEventsFiltered(type, fromLedger, toLedger);
-      res.status(200).json({ events });
+      const result = await database.getEventsFiltered(type, fromLedger, toLedger, {
+        limit: limitRaw,
+        cursorId,
+      });
+      res.status(200).json({ events: result.events, next_cursor: result.next_cursor });
     } catch (error) {
       next(error);
     }
-  });
+  };
+
+  app.get("/events", requireScope("read:analytics"), listEventsHandler);
+  app.get("/v1/events", requireScope("read:analytics"), listEventsHandler);
 
   // ------------------------------------------------------------------ Issue #1067: Invoice lifecycle routes
 
