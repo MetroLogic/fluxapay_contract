@@ -3756,5 +3756,8 @@ export {
   type GasEstimatorConfig,
   type GasEstimate,
   type GasOperation,
+  type FeeEstimate,
+  type FeeEstimateParams,
+  type FeeOperation,
 } from "./contracts/gas-estimator.js";
 

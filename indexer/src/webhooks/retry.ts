@@ -72,15 +72,18 @@ export function startWebhookRetryDaemon(
 
     for (const job of claimed) {
       const nextCount = job.retryCount + 1;
+      let retryAfterMs: number | null = null;
       try {
         const endpoint = await store.getEndpoint(job.endpointId);
         if (!endpoint || !endpoint.enabled) {
           throw new Error(`endpoint ${job.endpointId} unavailable`);
         }
 
-        const { attempt } = await deliverOnce(endpoint, job.payload, nextCount, {
+        const result = await deliverOnce(endpoint, job.payload, nextCount, {
           fetch: doFetch,
         });
+        const { attempt } = result;
+        retryAfterMs = result.retryAfterMs;
         await store.recordAttempt(attempt);
 
         if (attempt.success) {
@@ -115,10 +118,15 @@ export function startWebhookRetryDaemon(
           continue;
         }
 
+        const delayMs =
+          typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs)
+            ? Math.max(backoff, retryAfterMs)
+            : backoff;
+
         const scheduled = await store.scheduleWebhookRetry(job.id, job.claimToken, {
           retryCount: nextCount,
           error: msg,
-          delayMs: backoff,
+          delayMs,
         });
         if (!scheduled) {
           logger.error(
