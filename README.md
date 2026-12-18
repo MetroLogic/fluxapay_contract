@@ -439,3 +439,6 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
+
+<!-- handsoff-issue-1353 -->
+- #1353: test: add meta_transaction nonce reuse rejection test
