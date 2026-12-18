@@ -132,11 +132,12 @@ export class Database implements SettlementStore {
     return this.db.transaction(async (tx) => {
       const [eventType, eventSubtype] = event.topic;
       const table = this.getTableName(eventType, eventSubtype);
+      const fullEventType = eventSubtype ? `${eventType}/${eventSubtype}` : eventType;
       const inserted = await tx
         .insert(contractEvents)
         .values({
           eventId: event.id,
-          eventType,
+          eventType: fullEventType,
           ledger: event.ledger,
           txHash: event.txHash,
           timestamp: new Date(event.timestamp * 1000),
@@ -1336,6 +1337,38 @@ export class Database implements SettlementStore {
       .where(conditions.length ? and(...conditions) : undefined)
       .orderBy(desc(contractEvents.ledger), desc(contractEvents.id))
       .limit(100);
+  }
+
+  async getEventsForSSE(options: {
+    eventTypes?: string[];
+    limit?: number;
+  } = {}): Promise<Array<{
+    event_id: string;
+    event_type: string;
+    ledger: number;
+    data: unknown;
+    contract_id: string | null;
+    timestamp: Date;
+  }>> {
+    const conditions = [];
+    if (options.eventTypes && options.eventTypes.length > 0) {
+      // Filter at the database query level (not after loading all events).
+      conditions.push(inArray(contractEvents.eventType, options.eventTypes));
+    }
+
+    return this.db
+      .select({
+        event_id: contractEvents.eventId,
+        event_type: contractEvents.eventType,
+        ledger: contractEvents.ledger,
+        data: contractEvents.data,
+        contract_id: contractEvents.contractId,
+        timestamp: contractEvents.timestamp,
+      })
+      .from(contractEvents)
+      .where(conditions.length ? and(...conditions) : undefined)
+      .orderBy(desc(contractEvents.ledger), desc(contractEvents.id))
+      .limit(options.limit ?? 100);
   }
 
   async checkHealth(): Promise<{ healthy: boolean; database: string; details?: string }> {
