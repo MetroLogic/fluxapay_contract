@@ -17,10 +17,16 @@ independent audit and should be reviewed alongside the current contract source.
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Report security issues privately via one of the following channels:
+Report security issues privately via GitHub's **Private Vulnerability Reporting** flow:
 
 | Channel | Details |
 | ------- | ------- |
+| **GitHub Private Vulnerability Reporting (preferred)** | Open the repository **Security** tab → **Report a vulnerability**, or use [Submit via GitHub Security Advisories](../../security/advisories/new) |
+
+> [!NOTE]
+> The previous `security@fluxapay.com` email address is **no longer valid** — the domain has a null MX record and does not accept mail. Please do not send reports to that address. GitHub Private Vulnerability Reporting is the only supported private disclosure channel.
+
+If the "Report a vulnerability" button is not visible on the Security tab, private vulnerability reporting has not yet been enabled for the repository; in that case, please open a public issue **without any vulnerability details** asking maintainers to enable it, and submit the full report privately once the channel is available.
 | **GitHub Private Vulnerability Reporting** | [Report a vulnerability privately](../../security/advisories/new) — preferred channel |
 | **GitHub Security Advisories** | [Submit via GitHub Security Advisories](../../security/advisories/new) |
 
@@ -35,6 +41,7 @@ To help us triage quickly, please include:
 - Your assessment of severity (Critical / High / Medium / Low).
 - Any suggested mitigations or patches you have already identified.
 
+We do **not** require a PGP-encrypted submission; GitHub Security Advisories provide a private, encrypted channel for your report.
 We do **not** require a PGP-encrypted submission. If you prefer to encrypt your report, please indicate this in your private GitHub advisory and we will coordinate a key exchange through that private channel.
 
 ---
@@ -135,6 +142,9 @@ The policy is intentionally scoped to the `AdminAction` proposal set in the `Acc
 
 The following are **not eligible** for rewards or coordinated disclosure:
 
+- Stellar / Soroban platform vulnerabilities (report to Stellar Devel
+
+/* … truncated 674 chars — edit only what you need near the top … */
 - Stellar / Soroban platform vulnerabilities (report to Stellar Development Foundation)
 - Front-end web applications, dashboards, or off-chain APIs
 - TypeScript SDK (`sdk/`) — unless the issue causes an on-chain security impact
