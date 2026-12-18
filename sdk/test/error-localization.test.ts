@@ -1,6 +1,15 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { FluxapayError, toFluxapayError, getLocalizedErrorMessage, MESSAGES, SUPPORTED_LOCALES } from "../src/index.js";
+
+function readLocale(name: string): Record<string, string> {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const file = path.resolve(here, `../src/locales/${name}.json`);
+  return JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, string>;
+}
 
 describe("SDK Error Localization (Issue #852)", () => {
   test("supported locales list contains initial supported locales", () => {
@@ -59,5 +68,32 @@ describe("SDK Error Localization (Issue #852)", () => {
     assert.equal(getLocalizedErrorMessage(1, "unknown"), "Unauthorized operation");
     // Unknown error code falls back to defaultMessage or placeholder
     assert.equal(getLocalizedErrorMessage(999999, "fr", "Default fallback"), "Default fallback");
+  });
+
+  test("all locales contain every error code defined in en.json", () => {
+    const en = readLocale("en");
+    const locales = {
+      es: readLocale("es"),
+      fr: readLocale("fr"),
+      pt: readLocale("pt"),
+    };
+
+    const enKeys = Object.keys(en).sort((a, b) => Number(a) - Number(b));
+    for (const [name, locale] of Object.entries(locales)) {
+      for (const key of enKeys) {
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(locale, key),
+          true,
+          `${name}.json is missing translation for error code ${key}`,
+        );
+      }
+      for (const key of Object.keys(locale)) {
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(en, key),
+          true,
+          `${name}.json has unknown error code ${key} not present in en.json`,
+        );
+      }
+    }
   });
 });
