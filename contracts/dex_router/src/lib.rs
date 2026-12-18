@@ -17,6 +17,27 @@ pub struct SwapResult {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SwapArgs {
+    pub payment_id: String,
+    pub input_token: Address,
+    pub path: Vec<Address>,
+    pub min_output: i128,
+    pub dex_router: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExactOutputSwapArgs {
+    pub payment_id: String,
+    pub input_token: Address,
+    pub path: Vec<Address>,
+    pub exact_output: i128,
+    pub max_input: i128,
+    pub dex_router: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SwapExecuted {
     pub caller: Address,
     pub token_in: Address,
@@ -24,6 +45,14 @@ pub struct SwapExecuted {
     pub amount_in: i128,
     pub amount_out: i128,
     pub recipient: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentRecord {
+    pub payer: Address,
+    pub deposit_address: Address,
+    pub amount: i128,
 }
 
 #[contract]
@@ -308,6 +337,70 @@ mod test {
         assert_eq!(token_out.balance(&recipient), 100);
     }
 
+    // ---------------------------------------------------------------------
+    // Allowlist enforcement tests (issue #1354)
+    // ---------------------------------------------------------------------
+
+    /// Helper: register a fresh DexRouter, mock tokens and mock Soroswap
+    /// router, and fund the caller / mock router so a swap can succeed.
+    fn setup_swap_env(
+        env: &Env,
+    ) -> (DexRouterClient, Address, Address, Address, Address, Address) {
+        let dex_id = env.register_contract(None, DexRouter);
+        let dex = DexRouterClient::new(env, &dex_id);
+
+        let token_in_id = env.register_contract(None, MockToken);
+        let token_out_id = env.register_contract(None, MockToken);
+        let router_id = env.register_contract(None, MockSoroswapRouter);
+
+        let token_in = token::Client::new(env, &token_in_id);
+        let token_out = token::Client::new(env, &token_out_id);
+
+        let caller = Address::generate(env);
+        let recipient = Address::generate(env);
+
+        token_in.mint(&caller, &1_000);
+        token_out.mint(&router_id, &1_000);
+
+        (dex, token_in_id, token_out_id, router_id, caller, recipient)
+    }
+
+    /// A swap using a token that is not on the allowlist must be rejected.
+    #[test]
+    #[should_panic(expected = "token not allowlisted")]
+    fn execute_swap_rejects_non_allowlisted_token() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (dex, token_in_id, token_out_id, router_id, caller, recipient) =
+            setup_swap_env(&env);
+
+        // No token has been added to the allowlist, so the swap must fail.
+        dex.execute_swap(
+            &caller,
+            &token_in_id,
+            &token_out_id,
+            &100,
+            &100,
+            &recipient,
+            &router_id,
+            &100,
+        );
+    }
+
+    /// Adding a token to the allowlist makes the same swap succeed.
+    #[test]
+    fn execute_swap_succeeds_after_token_allowlisted() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (dex, token_in_id, token_out_id, router_id, caller, recipient) =
+            setup_swap_env(&env);
+
+        dex.add_allowed_token(&token_in_id);
+        dex.add_allowed_token(&token_out_id);
+
+        let result = dex.execute_swap(
     #[test]
     fn swap_exact_tokens_for_tokens_routes_output_to_to() {
         let env = Env::default();
@@ -374,6 +467,31 @@ mod test {
             &token_in_id,
             &token_out_id,
             &100,
+            &100,
+            &recipient,
+            &router_id,
+            &100,
+        );
+
+        assert_eq!(result.amount_in, 100);
+        assert_eq!(result.amount_out, 100);
+    }
+
+    /// Removing a token from the allowlist causes the swap to be rejected again.
+    #[test]
+    #[should_panic(expected = "token not allowlisted")]
+    fn execute_swap_rejected_after_token_removed_from_allowlist() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (dex, token_in_id, token_out_id, router_id, caller, recipient) =
+            setup_swap_env(&env);
+
+        dex.add_allowed_token(&token_in_id);
+        dex.add_allowed_token(&token_out_id);
+        dex.remove_allowed_token(&token_in_id);
+
+        dex.execute_swap(
             &150,
             &to,
             &router_id,
@@ -411,6 +529,9 @@ mod test {
             &token_in_id,
             &token_out_id,
             &100,
+            &100,
+            &recipient,
+            &router_id,
             &100,
             &to,
             &router_id,
