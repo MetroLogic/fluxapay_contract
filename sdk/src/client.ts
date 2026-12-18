@@ -24,6 +24,50 @@ export interface FluxapayClientOptions {
    * Required for `getPaymentHistory`.
    */
   indexerBaseUrl?: string;
+  /**
+   * Payment processor contract client used by `createPayment`.
+   * Must expose a `create_payment` method.
+   */
+  paymentProcessor?: PaymentProcessorLike;
+}
+
+export interface PaymentProcessorLike {
+  /**
+   * Invokes the on-chain PaymentProcessor.create_payment contract method.
+   */
+  create_payment(args: Record<string, unknown>): Promise<
+    | { txHash: string; hash?: string }
+    | { hash: string; txHash?: string }
+    | { transactionHash: string }
+  >;
+}
+
+export interface CreatePaymentInput {
+  /** Unique payment identifier. */
+  paymentId: string;
+  /** Merchant identifier receiving the payment. */
+  merchantId: string;
+  /** Payment amount in the smallest token unit. */
+  amount: bigint;
+  /** Currency/token symbol (for example, `USDC`). */
+  currency: string;
+  /** Deposit address for the payment. */
+  depositAddress: string;
+  /** Optional operation name used for fee estimation. Defaults to `create_payment`. */
+  operation?: string;
+  /** When true, skips the fee estimation RPC round-trip. */
+  skipFeeEstimation?: boolean;
+  /** Extra arguments forwarded to `PaymentProcessor.create_payment`. */
+  contractArgs?: Record<string, unknown>;
+}
+
+export interface CreatePaymentResult {
+  /** The created payment identifier. */
+  paymentId: string;
+  /** Fee estimate used for the payment (zeroed when skipped). */
+  fee: FeeEstimate;
+  /** Transaction hash returned by the contract invocation. */
+  txHash: string;
 }
 
 export type PaymentStatus =
@@ -140,11 +184,13 @@ export class FluxapayClient {
   private gasEstimator: GasEstimator;
   private maxRetries: number;
   private indexerBaseUrl?: string;
+  private paymentProcessor?: PaymentProcessorLike;
 
   constructor(gasEstimator: GasEstimator, options: FluxapayClientOptions = {}) {
     this.gasEstimator = gasEstimator;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-    this.indexerBaseUrl = options.indexerBaseUrl?.replace(/\/$/, "");
+    this.indexerBaseUrl = options.indexerBaseUrl ? options.indexerBaseUrl.replace(/\/+$/, '') : undefined;
+    this.paymentProcessor = options.paymentProcessor;
   }
 
   /**
@@ -236,6 +282,60 @@ export class FluxapayClient {
     return {
       payments,
       nextCursor: data.next_cursor ?? data.nextCursor ?? null,
+    };
+  }
+
+  /**
+   * Create a payment by estimating fees (unless skipped) and invoking the
+   * on-chain PaymentProcessor.create_payment contract method.
+   *
+   * @param args - Payment creation input.
+   * @param args.paymentId - Unique payment identifier.
+   * @param args.merchantId - Merchant identifier receiving the payment.
+   * @param args.amount - Payment amount in the smallest token unit.
+   * @param args.currency - Currency/token symbol (for example, `USDC`).
+   * @param args.depositAddress - Deposit address for the payment.
+   * @param args.operation - Fee-estimation operation name. Defaults to `create_payment`.
+   * @param args.skipFeeEstimation - When true, skips the fee estimation RPC round-trip.
+   * @param args.contractArgs - Extra arguments forwarded to `PaymentProcessor.create_payment`.
+   * @returns The created payment id, fee estimate, and transaction hash.
+   * @throws Error when a payment processor is not configured or the invocation fails.
+   */
+  async createPayment(args: CreatePaymentInput): Promise<CreatePaymentResult> {
+    if (!this.paymentProcessor) {
+      throw new Error('paymentProcessor is required to call createPayment');
+    }
+
+    const fee = args.skipFeeEstimation
+      ? { baseFee: 0n, platformFee: 0n, totalFee: 0n, currency: 'USDC' as const }
+      : await this.estimateFee({
+          operation: args.operation ?? 'create_payment',
+          amount: args.amount,
+          merchantId: args.merchantId,
+        });
+
+    const result = await this.paymentProcessor.create_payment({
+      payment_id: args.paymentId,
+      merchant_id: args.merchantId,
+      amount: args.amount,
+      currency: args.currency,
+      deposit_address: args.depositAddress,
+      ...(args.contractArgs ?? {}),
+    });
+
+    const txHash =
+      typeof result === 'string'
+        ? result
+        : (result as any).txHash ?? (result as any).hash ?? (result as any).transactionHash;
+
+    if (!txHash || typeof txHash !== 'string') {
+      throw new Error('create_payment did not return a transaction hash');
+    }
+
+    return {
+      paymentId: args.paymentId,
+      fee,
+      txHash,
     };
   }
 }
