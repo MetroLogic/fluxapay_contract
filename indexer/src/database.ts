@@ -1351,6 +1351,16 @@ export class Database implements SettlementStore {
     }
   }
 
+  async getMaxIndexedLedger(): Promise<number | null> {
+    const rows = await this.db
+      .select({ maxLedger: sql<number | null>`MAX(${contractEvents.ledger})` })
+      .from(contractEvents);
+    const value = (rows[0] as any)?.maxLedger;
+    if (value === null || value === undefined) return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
   async getAdminStats(): Promise<Record<string, number>> {
     const rows = await this.db
       .select({

@@ -102,6 +102,33 @@ async function checkSorobanRpcEndpoint(endpoint: string): Promise<boolean> {
   }
 }
 
+async function getSorobanLatestLedger(endpoint: string): Promise<number | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3_000);
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getLatestLedger" }),
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    const body = (await response.json()) as { result?: { sequence?: unknown } };
+    const seq = Number((body as any)?.result?.sequence);
+    return Number.isFinite(seq) ? seq : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getHealthMaxLedgerLag(): number {
+  const raw = Number(process.env.HEALTH_MAX_LEDGER_LAG ?? "100");
+  return Number.isFinite(raw) && raw >= 0 ? raw : 100;
+}
+
+
 function asInteger(value: unknown): bigint {
   const parsed = BigInt(String(value ?? 0));
   return parsed;
@@ -545,6 +572,47 @@ export function createServer(
       rate: formatFixed(cached.rate, 2),
       rate_age_secs: rateAgeSecs,
       stale,
+    });
+  });
+
+  // Issue #1361: health endpoint for load balancers / liveness probes (no auth).
+  app.get("/health", async (_req: Request, res: Response) => {
+    const dbHealth = await database.checkHealth();
+    const maxLag = getHealthMaxLedgerLag();
+    const rpcUrl = process.env.SOROBAN_RPC_URL;
+
+    let ledgerLag: number | null = null;
+    let tipLedger: number | null = null;
+    let indexedLedger: number | null = null;
+
+    if (dbHealth.healthy) {
+      indexedLedger = await database.getMaxIndexedLedger();
+      if (rpcUrl) {
+        tipLedger = await getSorobanLatestLedger(rpcUrl);
+      }
+      if (indexedLedger !== null && tipLedger !== null) {
+        ledgerLag = Math.max(0, tipLedger - indexedLedger);
+      }
+    }
+
+    const lagTooHigh = ledgerLag !== null && ledgerLag > maxLag;
+    const healthy = dbHealth.healthy && !lagTooHigh;
+
+    if (!healthy) {
+      res.status(503).json({
+        status: "unhealthy",
+        db: dbHealth.healthy ? "connected" : "disconnected",
+        ledger_lag: ledgerLag,
+        ...(dbHealth.details ? { details: dbHealth.details } : {}),
+        ...(lagTooHigh ? { max_ledger_lag: maxLag } : {}),
+      });
+      return;
+    }
+
+    res.status(200).json({
+      status: "ok",
+      db: "connected",
+      ledger_lag: ledgerLag ?? 0,
     });
   });
 
