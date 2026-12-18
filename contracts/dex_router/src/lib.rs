@@ -149,6 +149,75 @@ impl DexRouter {
             amount_out: actual_out,
         }
     }
+
+    /// Execute an exact-input swap with slippage, deadline, and recipient
+    /// protection.
+    ///
+    /// - Rejects the swap if `deadline` is in the past.
+    /// - Rejects the swap if the realized output is below `amount_out_min`.
+    /// - Routes the output tokens to `to`.
+    pub fn swap_exact_tokens_for_tokens(
+        env: Env,
+        caller: Address,
+        token_in: Address,
+        token_out: Address,
+        amount_in: i128,
+        amount_out_min: i128,
+        to: Address,
+        soroswap_router: Address,
+        deadline: u64,
+    ) -> SwapResult {
+        caller.require_auth();
+
+        if amount_in <= 0 {
+            panic!("amount_in must be positive");
+        }
+
+        if deadline < env.ledger().timestamp() {
+            panic!("swap deadline expired");
+        }
+
+        // 1. Pull input tokens from the caller into this router.
+        let token_in_client = token::Client::new(&env, &token_in);
+        token_in_client.transfer(&caller, &env.current_contract_address(), &amount_in);
+
+        // 2. Delegate the actual swap to the Soroswap router.
+        let router_client = soroswap_router_client(&env, &soroswap_router);
+        let actual_out = router_client.swap(
+            &env.current_contract_address(),
+            &token_in,
+            &token_out,
+            &amount_in,
+            &amount_out_min,
+        );
+
+        // 3. Enforce slippage protection.
+        if actual_out < amount_out_min {
+            panic!("insufficient output amount");
+        }
+
+        // 4. Route output tokens to the requested destination.
+        let token_out_client = token::Client::new(&env, &token_out);
+        token_out_client.transfer(&env.current_contract_address(), &to, &actual_out);
+
+        // 5. Emit the event only after both transfers have succeeded.
+        env.events().publish(
+            (Symbol::new(&env, "SWAP"), Symbol::new(&env, "EXECUTED")),
+            SwapExecuted {
+                caller: caller.clone(),
+                token_in: token_in.clone(),
+                token_out: token_out.clone(),
+                amount_in,
+                amount_out: actual_out,
+                recipient: to.clone(),
+            },
+        );
+
+        SwapResult {
+            amount_in,
+            amount_out: actual_out,
+        }
+    }
 }
 
 /// Minimal client for the Soroswap router `swap` entrypoint.
@@ -181,7 +250,7 @@ fn soroswap_router_client(env: &Env, router: &Address) -> SoroswapRouterClient {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger};
     use soroban_sdk::{contract, contractimpl, Env};
 
     #[contract]
@@ -332,6 +401,68 @@ mod test {
         dex.add_allowed_token(&token_out_id);
 
         let result = dex.execute_swap(
+    #[test]
+    fn swap_exact_tokens_for_tokens_routes_output_to_to() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let dex_id = env.register_contract(None, DexRouter);
+        let dex = DexRouterClient::new(&env, &dex_id);
+
+        let token_in_id = env.register_contract(None, MockToken);
+        let token_out_id = env.register_contract(None, MockToken);
+        let router_id = env.register_contract(None, MockSoroswapRouter);
+
+        let token_in = token::Client::new(&env, &token_in_id);
+        let token_out = token::Client::new(&env, &token_out_id);
+
+        let caller = Address::generate(&env);
+        let to = Address::generate(&env);
+
+        token_in.mint(&caller, &1_000);
+        token_out.mint(&router_id, &1_000);
+
+        let deadline = env.ledger().timestamp() + 100;
+        let result = dex.swap_exact_tokens_for_tokens(
+            &caller,
+            &token_in_id,
+            &token_out_id,
+            &100,
+            &100,
+            &to,
+            &router_id,
+            &deadline,
+        );
+
+        assert_eq!(result.amount_out, 100);
+        assert_eq!(token_in.balance(&caller), 900);
+        assert_eq!(token_out.balance(&to), 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "insufficient output amount")]
+    fn swap_exact_tokens_for_tokens_rejects_slippage() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let dex_id = env.register_contract(None, DexRouter);
+        let dex = DexRouterClient::new(&env, &dex_id);
+
+        let token_in_id = env.register_contract(None, MockToken);
+        let token_out_id = env.register_contract(None, MockToken);
+        let router_id = env.register_contract(None, MockSoroswapRouter);
+
+        let token_in = token::Client::new(&env, &token_in_id);
+        let token_out = token::Client::new(&env, &token_out_id);
+
+        let caller = Address::generate(&env);
+        let to = Address::generate(&env);
+
+        token_in.mint(&caller, &1_000);
+        token_out.mint(&router_id, &1_000);
+
+        let deadline = env.ledger().timestamp() + 100;
+        dex.swap_exact_tokens_for_tokens(
             &caller,
             &token_in_id,
             &token_out_id,
@@ -361,6 +492,39 @@ mod test {
         dex.remove_allowed_token(&token_in_id);
 
         dex.execute_swap(
+            &150,
+            &to,
+            &router_id,
+            &deadline,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "swap deadline expired")]
+    fn swap_exact_tokens_for_tokens_rejects_expired_deadline() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let dex_id = env.register_contract(None, DexRouter);
+        let dex = DexRouterClient::new(&env, &dex_id);
+
+        let token_in_id = env.register_contract(None, MockToken);
+        let token_out_id = env.register_contract(None, MockToken);
+        let router_id = env.register_contract(None, MockSoroswapRouter);
+
+        let token_in = token::Client::new(&env, &token_in_id);
+        let token_out = token::Client::new(&env, &token_out_id);
+
+        let caller = Address::generate(&env);
+        let to = Address::generate(&env);
+
+        token_in.mint(&caller, &1_000);
+        token_out.mint(&router_id, &1_000);
+
+        let deadline = env.ledger().timestamp();
+        env.ledger().set_timestamp(deadline + 1);
+
+        dex.swap_exact_tokens_for_tokens(
             &caller,
             &token_in_id,
             &token_out_id,
@@ -369,6 +533,9 @@ mod test {
             &recipient,
             &router_id,
             &100,
+            &to,
+            &router_id,
+            &deadline,
         );
     }
 }
