@@ -33,6 +33,7 @@ export interface EventSubscriptionConfig {
   dlqRetryIntervalMs: number;
   dlqMinAgeSeconds: number;
   apiPort: number;
+  batchConcurrency?: number;
 }
 
 export type ReplayWebhookDispatcher = (event: AnyEvent) => Promise<void>;
@@ -195,6 +196,7 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): EventSu
     dlqRetryIntervalMs: parseInt(env.DLQ_RETRY_INTERVAL_MS || "60000", 10),
     dlqMinAgeSeconds: parseInt(env.DLQ_MIN_AGE_SECONDS || "60", 10),
     apiPort: parseInt(env.PORT || env.INDEXER_API_PORT || "3001", 10),
+    batchConcurrency: parseInt(env.BATCH_CONCURRENCY || "10", 10),
   };
 }
 
@@ -350,45 +352,57 @@ export class EventSubscriber {
   /**
    * Process a batch of events with error isolation so one event failure does not
    * roll back or cancel processing for the remainder of the batch.
+   *
+   * Events are processed in parallel with a bounded concurrency limit.
    */
   async processBatch(events: any[]): Promise<{ processed: number; stored: number; errors: number }> {
     let processed = 0;
     let stored = 0;
     let errors = 0;
 
-    for (const event of events) {
-      processed++;
-      const eventId = `${event.ledger}-${event.txHash}-${event.id || Date.now()}`;
-      try {
-        const parsedEvent = this.parseEvent(event);
-        if (parsedEvent) {
-          const wasStored = await this.database.storeEvent(parsedEvent);
-          if (wasStored) {
-            stored++;
-            console.log(`✓ Stored event ${parsedEvent.id} from contract ${parsedEvent.contractId}`);
-            await this.dispatchLiveSSE(parsedEvent);
-          }
-        }
+    const concurrency = Math.max(1, this.config.batchConcurrency ?? 10);
+    let nextIndex = 0;
 
-        // Settlement offramp: PaymentProcessor::settle_payment emits
-        // (PAYMENT, ANCHOR_WITHDRAW, merchant_id, anchor_domain) whenever
-        // the settled merchant has an AnchorConfig on file. Trigger the
-        // SEP-6 withdrawal flow for it, independent of whether the raw
-        // event was also persisted to contract_events above.
-        const anchorWithdraw = this.tryParseAnchorWithdraw(event);
-        if (anchorWithdraw) {
-          await this.settlementService.settle(anchorWithdraw);
+    const worker = async () => {
+      while (nextIndex < events.length) {
+        const current = nextIndex++;
+        const event = events[current];
+        processed++;
+        const eventId = `${event.ledger}-${event.txHash}-${event.id || Date.now()}`;
+        try {
+          const parsedEvent = this.parseEvent(event);
+          if (parsedEvent) {
+            const wasStored = await this.database.storeEvent(parsedEvent);
+            if (wasStored) {
+              stored++;
+              console.log(`✓ Stored event ${parsedEvent.id} from contract ${parsedEvent.contractId}`);
+              await this.dispatchLiveSSE(parsedEvent);
+            }
+          }
+
+          // Settlement offramp: PaymentProcessor::settle_payment emits
+          // (PAYMENT, ANCHOR_WITHDRAW, merchant_id, anchor_domain) whenever
+          // the settled merchant has an AnchorConfig on file. Trigger the
+          // SEP-6 withdrawal flow for it, independent of whether the raw
+          // event was also persisted to contract_events above.
+          const anchorWithdraw = this.tryParseAnchorWithdraw(event);
+          if (anchorWithdraw) {
+            await this.settlementService.settle(anchorWithdraw);
+          }
+        } catch (error: any) {
+          errors++;
+          console.error(`Error processing event ${eventId}:`, error);
+          await this.database.storeDeadLetterEvent(
+            eventId,
+            event,
+            error.message || String(error)
+          );
         }
-      } catch (error: any) {
-        errors++;
-        console.error(`Error processing event ${eventId}:`, error);
-        await this.database.storeDeadLetterEvent(
-          eventId,
-          event,
-          error.message || String(error)
-        );
       }
-    }
+    };
+
+    const workers = Array.from({ length: Math.min(concurrency, events.length) }, () => worker());
+    await Promise.all(workers);
 
     return { processed, stored, errors };
   }
