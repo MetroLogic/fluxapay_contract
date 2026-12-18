@@ -43,10 +43,50 @@ export function truncateResponseBody(
   return buf.subarray(0, maxBytes).toString("utf8").replace(/�+$/, "");
 }
 
+export function parseRetryAfterMs(
+  response: {
+    status: number;
+    headers?: { get(name: string): string | null } | Record<string, string | undefined>;
+  },
+  nowMs: number = Date.now(),
+): number | null {
+  if (response.status !== 429 || !response.headers) return null;
+
+  const raw =
+    typeof (response.headers as { get?: unknown }).get === "function"
+      ? (response.headers as { get(name: string): string | null }).get("retry-after") ??
+        (response.headers as { get(name: string): string | null }).get("Retry-After")
+      : (response.headers as Record<string, string | undefined>)["retry-after"] ??
+        (response.headers as Record<string, string | undefined>)["Retry-After"];
+
+  if (raw == null) return null;
+  const value = String(raw).trim();
+  if (!value) return null;
+
+  // Numeric seconds (the common case and the one required by the issue).
+  if (/^\d+$/.test(value)) {
+    return Number(value) * 1000;
+  }
+
+  // HTTP-date fallback.
+  const asDate = Date.parse(value);
+  if (!Number.isNaN(asDate)) {
+    return Math.max(0, asDate - nowMs);
+  }
+
+  return null;
+}
+
+
 export interface DeliveryResult {
   attempt: DeliveryAttempt;
   /** The exact body that was signed, so a caller can echo it for debugging. */
   signedBody: string;
+  /**
+   * When the endpoint returns 429 with a numeric Retry-After header, this is
+   * the minimum delay (ms) before the next retry. Null when not applicable.
+   */
+  retryAfterMs: number | null;
 }
 
 export type FetchLike = (
@@ -57,7 +97,11 @@ export type FetchLike = (
     body: string;
     signal?: AbortSignal;
   },
-) => Promise<{ status: number; text: () => Promise<string> }>;
+) => Promise<{
+  status: number;
+  text: () => Promise<string>;
+  headers?: { get(name: string): string | null } | Record<string, string | undefined>;
+}>;
 
 /**
  * Deliver one envelope to one endpoint and describe the attempt.
@@ -113,9 +157,11 @@ export async function deliverOnce(
     });
 
     const text = await response.text().catch(() => "");
+    const retryAfterMs = parseRetryAfterMs(response, startedAt);
 
     return {
       signedBody: body,
+      retryAfterMs,
       attempt: {
         ...base,
         httpStatus: response.status,
@@ -129,6 +175,7 @@ export async function deliverOnce(
   } catch (error) {
     return {
       signedBody: body,
+      retryAfterMs: null,
       attempt: {
         ...base,
         httpStatus: null,

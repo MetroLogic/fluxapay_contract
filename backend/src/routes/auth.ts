@@ -29,8 +29,15 @@ interface BucketState {
   updatedAt: number;
 }
 
-const AUTH_RATE_LIMIT = 10;
 const AUTH_RATE_WINDOW_MS = 60_000;
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.floor(parsed);
+}
 
 function clientIp(req: Request): string {
   const forwarded = req.headers["x-forwarded-for"];
@@ -40,9 +47,9 @@ function clientIp(req: Request): string {
   return req.ip || req.socket?.remoteAddress || "unknown";
 }
 
-function createAuthRateLimiter() {
+export function createAuthRateLimiter(limit = 10, windowMs = AUTH_RATE_WINDOW_MS) {
   const buckets = new Map<string, BucketState>();
-  const refillRate = AUTH_RATE_LIMIT / AUTH_RATE_WINDOW_MS;
+  const refillRate = limit / windowMs;
 
   return (req: Request, res: Response, next: NextFunction) => {
     const key = clientIp(req);
@@ -50,20 +57,17 @@ function createAuthRateLimiter() {
     const existing = buckets.get(key);
     const state: BucketState = existing
       ? {
-          tokens: Math.min(
-            AUTH_RATE_LIMIT,
-            existing.tokens + (now - existing.updatedAt) * refillRate,
-          ),
+          tokens: Math.min(limit, existing.tokens + (now - existing.updatedAt) * refillRate),
           updatedAt: now,
         }
-      : { tokens: AUTH_RATE_LIMIT, updatedAt: now };
+      : { tokens: limit, updatedAt: now };
 
     if (state.tokens < 1) {
       const msUntilToken = Math.ceil((1 - state.tokens) / refillRate);
       const retryAfter = Math.max(1, Math.ceil(msUntilToken / 1000));
       buckets.set(key, state);
       res.setHeader("Retry-After", String(retryAfter));
-      res.setHeader("X-RateLimit-Limit", String(AUTH_RATE_LIMIT));
+      res.setHeader("X-RateLimit-Limit", String(limit));
       res.setHeader("X-RateLimit-Remaining", "0");
       res.setHeader("X-RateLimit-Reset", String(Math.ceil((now + msUntilToken) / 1000)));
       res.status(429).json({ error: "Too Many Requests" });
@@ -72,8 +76,8 @@ function createAuthRateLimiter() {
 
     state.tokens -= 1;
     buckets.set(key, state);
-    const msUntilFull = Math.ceil((AUTH_RATE_LIMIT - state.tokens) / refillRate);
-    res.setHeader("X-RateLimit-Limit", String(AUTH_RATE_LIMIT));
+    const msUntilFull = Math.ceil((limit - state.tokens) / refillRate);
+    res.setHeader("X-RateLimit-Limit", String(limit));
     res.setHeader("X-RateLimit-Remaining", String(Math.floor(state.tokens)));
     res.setHeader("X-RateLimit-Reset", String(Math.ceil((now + msUntilFull) / 1000)));
     next();
@@ -89,7 +93,10 @@ export function createAuthRouter(config: AuthRouterConfig): Router {
   const rpcUrl = config.rpcUrl || "https://soroban-testnet.stellar.org";
   const stellarRpc = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith("http://") });
   const challenges = new Map<string, IssuedChallenge>();
-  const rateLimiter = createAuthRateLimiter();
+  const challengeLimit = readPositiveIntEnv("RATE_LIMIT_CHALLENGE", 10);
+  const verifyLimit = readPositiveIntEnv("RATE_LIMIT_VERIFY", 20);
+  const challengeRateLimiter = createAuthRateLimiter(challengeLimit);
+  const verifyRateLimiter = createAuthRateLimiter(verifyLimit);
 
   const issueChallenge = async (req: Request, res: Response) => {
     const account = req.query.account;
@@ -202,9 +209,11 @@ export function createAuthRouter(config: AuthRouterConfig): Router {
     }
   };
 
-  router.get("/", rateLimiter, issueChallenge);
-  router.get("/challenge", rateLimiter, issueChallenge);
-  router.post("/", rateLimiter, authenticate);
-  router.post("/token", rateLimiter, authenticate);
+  router.get("/", challengeRateLimiter, issueChallenge);
+  router.get("/challenge", challengeRateLimiter, issueChallenge);
+  router.post("/challenge", challengeRateLimiter, issueChallenge);
+  router.post("/", verifyRateLimiter, authenticate);
+  router.post("/token", verifyRateLimiter, authenticate);
+  router.post("/verify", verifyRateLimiter, authenticate);
   return router;
 }

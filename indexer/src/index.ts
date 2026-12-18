@@ -141,6 +141,19 @@ export function createReplayWebhookDispatcher(
     for (const endpoint of endpoints) {
       const { attempt } = await deliverOnce(endpoint, envelope, 1, { fetch });
       await store.recordAttempt(attempt);
+      // Issue #1363: persist failed deliveries as pending retries in DB.
+      if (!attempt.success && typeof (store as any).enqueuePendingWebhookRetry === "function") {
+        await (store as any).enqueuePendingWebhookRetry({
+          endpointId: endpoint.id,
+          eventType: envelope.type,
+          paymentId: (envelope.data as any).payment_id ?? null,
+          payload: envelope,
+          nextRetryAt: new Date(Date.now() + 60_000),
+          retryCount: 1,
+          error: attempt.responseBody,
+          livemode: envelope.livemode,
+        });
+      }
     }
   };
 }
@@ -607,20 +620,64 @@ export class EventSubscriber {
     }
   }
 
+  private normalizeScValNative(value: unknown): unknown {
+    if (value instanceof Map) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of value.entries()) {
+        out[String(k)] = this.normalizeScValNative(v);
+      }
+      return out;
+    }
+    if (Array.isArray(value)) {
+      return value.map((v) => this.normalizeScValNative(v));
+    }
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = this.normalizeScValNative(v);
+      }
+      return out;
+    }
+    if (typeof value === "bigint") {
+      const asNumber = Number(value);
+      return Number.isSafeInteger(asNumber) ? asNumber : value.toString();
+    }
+    return value;
+  }
+
   scValToObject(
     scval: unknown,
     topics: string[] = [],
     rawTopics: unknown[] = [],
   ): Record<string, unknown> {
-    const value =
-      scval &&
-      typeof scval === "object" &&
-      "switch" in scval &&
-      typeof scval.switch === "function"
-        ? scValToNative(scval as Parameters<typeof scValToNative>[0])
-        : scval;
+    let decoded: unknown = scval;
+    try {
+      if (
+        scval &&
+        typeof scval === "object" &&
+        "switch" in scval &&
+        typeof (scval as { switch?: unknown }).switch === "function"
+      ) {
+        decoded = scValToNative(scval as Parameters<typeof scValToNative>[0]);
+      }
+    } catch {
+      decoded = scval;
+    }
+
+    const value = this.normalizeScValNative(decoded);
     if (value && typeof value === "object" && !Array.isArray(value)) {
-      return value as Record<string, unknown>;
+      const obj = value as Record<string, unknown>;
+      // Ensure PAYMENT/CONFIRMED-style fields are present when topics carry them.
+      const topic = `${topics[0]}/${topics[1]}`;
+      if (topic === "PAYMENT/CONFIRMED") {
+        return {
+          payment_id: obj.payment_id ?? obj.paymentId ?? topics[2],
+          amount: obj.amount,
+          merchant_id: obj.merchant_id ?? obj.merchantId ?? topics[3] ?? topics[2],
+          ...obj,
+        };
+      }
+      return obj;
     }
     if (!Array.isArray(value)) {
       return value === undefined ? {} : { value };
@@ -628,6 +685,12 @@ export class EventSubscriber {
 
     const topic = `${topics[0]}/${topics[1]}`;
     switch (topic) {
+      case "PAYMENT/CONFIRMED":
+        return {
+          payment_id: value[0] ?? topics[2],
+          amount: value[1],
+          merchant_id: value[2] ?? topics[3] ?? topics[2],
+        };
       case "PAYMENT/CREATED":
         return {
           payment_id: value[0],
@@ -743,8 +806,10 @@ export class EventSubscriber {
       case "SUBSCRIPTION/COMPLETED":
         return { subscription_id: value[0], total_cycles: value[1] };
       default:
+        // Issue #1357: avoid opaque {raw: <ScVal>} blobs; return decoded native value.
+        if (value && typeof value === "object") return value as Record<string, unknown>;
         return {
-          raw: value,
+          value,
           ...(rawTopics[2] === undefined ? {} : { topic_value: topics[2] }),
         };
     }

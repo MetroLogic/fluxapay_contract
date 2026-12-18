@@ -18,6 +18,7 @@ export {
   startWebhookRetryDaemon, WEBHOOK_CLAIM_LEASE_MS, WEBHOOK_RETRY_INTERVAL_MS,
   type RetryJobHandle, type WebhookRetryDaemonOptions,
 } from "./retry";
+export { PendingWebhookRetryScheduler } from "./pending-retry-scheduler";
 export {
   buildSignatureHeader,
   computeSignature,

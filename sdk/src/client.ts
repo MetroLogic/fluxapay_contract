@@ -194,6 +194,18 @@ export class FluxapayClient {
   }
 
   /**
+   * Check whether the PaymentProcessor contract has been initialized.
+   *
+   * Calls the on-chain `is_initialized` view, which returns `true` when the
+   * admin key is set in persistent storage and `false` otherwise. Useful for
+   * idempotent deployment scripts and dashboards that need to decide whether
+   * to call `initialize`.
+   */
+  async isInitialized(): Promise<boolean> {
+    return this.gasEstimator.isInitialized();
+  }
+
+  /**
    * Estimate the fees for an operation before submission.
    *
    * Calls the on-chain `GasEstimator` contract to simulate the operation and

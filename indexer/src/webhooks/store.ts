@@ -497,4 +497,81 @@ export class WebhookStore {
     );
     return rowCount ?? 0;
   }
+
+  /**
+   * Persist a pending webhook retry in webhook_delivery_log (Issue #1363).
+   * DB is the source of truth; timers only schedule work.
+   */
+  async enqueuePendingWebhookRetry(input: {
+    endpointId: string;
+    eventType: string;
+    paymentId: string | null;
+    payload: WebhookEnvelope;
+    nextRetryAt: Date;
+    retryCount: number;
+    error?: string | null;
+    livemode: boolean;
+  }): Promise<string> {
+    const { rows } = await this.pool.query(
+      `INSERT INTO webhook_delivery_log
+         (endpoint_id, event_type, payment_id, attempt_number, http_status, response_body,
+          duration_ms, success, livemode, next_retry_at, payload, retry_count, last_error, pending)
+       VALUES ($1, $2, $3, $4, NULL, NULL, NULL, FALSE, $5, $6, $7, $8, $9, TRUE)
+       RETURNING id`,
+      [
+        input.endpointId,
+        input.eventType,
+        input.paymentId,
+        input.retryCount,
+        input.livemode,
+        input.nextRetryAt.toISOString(),
+        JSON.stringify(input.payload),
+        input.retryCount,
+        input.error ?? null,
+      ],
+    );
+    return rows[0].id as string;
+  }
+
+  /** List pending retries due now (or earlier). Used on startup/restart recovery. */
+  async listDuePendingWebhookRetries(limit = 100): Promise<Array<{
+    id: string;
+    endpoint_id: string;
+    event_type: string;
+    payment_id: string | null;
+    payload: WebhookEnvelope | null;
+    retry_count: number;
+    livemode: boolean;
+  }>> {
+    const { rows } = await this.pool.query(
+      `SELECT id, endpoint_id, event_type, payment_id, payload, COALESCE(retry_count, 0) AS retry_count, livemode
+         FROM webhook_delivery_log
+        WHERE pending = TRUE
+          AND next_retry_at IS NOT NULL
+          AND next_retry_at <= NOW()
+        ORDER BY next_retry_at ASC
+        LIMIT $1`,
+      [limit],
+    );
+    return rows.map((r: any) => ({
+      id: r.id,
+      endpoint_id: r.endpoint_id,
+      event_type: r.event_type,
+      payment_id: r.payment_id ?? null,
+      payload: (r.payload as WebhookEnvelope | null) ?? null,
+      retry_count: Number(r.retry_count ?? 0),
+      livemode: Boolean(r.livemode),
+    }));
+  }
+
+  async markPendingWebhookRetryDone(id: string, error?: string | null): Promise<void> {
+    await this.pool.query(
+      `UPDATE webhook_delivery_log
+          SET pending = FALSE,
+              next_retry_at = NULL,
+              last_error = COALESCE($2, last_error)
+        WHERE id = $1`,
+      [id, error ?? null],
+    );
+  }
 }

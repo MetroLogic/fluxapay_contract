@@ -17,6 +17,7 @@
     "test:cors": "ts-node --transpile-only test/cors.test.ts",
     "test:idempotency": "ts-node --transpile-only test/idempotency.test.ts",
     "test:payments-status": "ts-node --transpile-only test/payments-status.test.ts",
+    "test:payments-contract": "ts-node --transpile-only test/payments-contract.test.ts",
     "test:request-id": "ts-node --transpile-only test/request-id.test.ts",
     "test": "npm run test:content-type && npm run test:settlements && npm run test:validation && npm run test:request-logger && npm run test:cors && npm run test:payments-status && npm run test:request-id"
   },

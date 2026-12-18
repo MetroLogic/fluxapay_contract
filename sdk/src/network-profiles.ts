@@ -2,6 +2,20 @@ import { Networks } from "@stellar/stellar-sdk";
 
 export type NetworkEnvironment = "mainnet" | "testnet" | "sandbox" | "standalone";
 
+/**
+ * Supported network names accepted by {@link getNetworkConfig}.
+ */
+export type NetworkName = "testnet" | "mainnet" | "local";
+
+/**
+ * Normalized network configuration returned by {@link getNetworkConfig}.
+ */
+export interface NetworkConfig {
+  rpcUrl: string;
+  networkPassphrase: string;
+  contractIds: FluxapayContractIds;
+}
+
 export interface NetworkProfile {
   environment: NetworkEnvironment;
   networkPassphrase: string;
@@ -128,4 +142,34 @@ export class NetworkProfileSwitcher {
       profile.defaultContractId = contractId;
     }
   }
+}
+
+const NETWORK_NAME_TO_ENV: Record<NetworkName, NetworkEnvironment> = {
+  mainnet: "mainnet",
+  testnet: "testnet",
+  local: "standalone",
+};
+
+/**
+ * Returns a typed network configuration for the given network name.
+ *
+ * @param network - One of "testnet", "mainnet", or "local".
+ * @returns The {@link NetworkConfig} containing `rpcUrl`, `networkPassphrase`, and `contractIds`.
+ * @throws {Error} If `network` is not a supported network name.
+ */
+export function getNetworkConfig(network: "testnet" | "mainnet" | "local"): NetworkConfig {
+  const env = NETWORK_NAME_TO_ENV[network as NetworkName];
+  if (!env) {
+    const supported = Object.keys(NETWORK_NAME_TO_ENV).join(", ");
+    throw new Error(
+      `Unknown network "${String(network)}". Supported networks: ${supported}.`,
+    );
+  }
+
+  const profile = NetworkProfiles[env];
+  return {
+    rpcUrl: profile.rpcUrl,
+    networkPassphrase: profile.networkPassphrase,
+    contractIds: FLUXAPAY_CONTRACT_IDS[env],
+  };
 }

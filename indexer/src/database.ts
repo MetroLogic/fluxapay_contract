@@ -1444,6 +1444,44 @@ export class Database implements SettlementStore {
   }
 
   /**
+   * DLQ status breakdown grouped by event type (Issue #1365).
+   */
+  async getDlqStatus(): Promise<{
+    total: number;
+    byType: Record<string, { count: number; lastError: string; lastFailedAt: string }>;
+  }> {
+    const result = await this.db.execute(sql`
+      SELECT
+        COALESCE(raw_data->>'type', raw_data->>'event_type', 'unknown') AS event_type,
+        COUNT(*)::int AS count,
+        (ARRAY_AGG(error ORDER BY created_at DESC))[1] AS last_error,
+        MAX(created_at) AS last_failed_at
+      FROM dead_letter_events
+      GROUP BY 1
+      ORDER BY 1
+    `);
+    const rows = ((result as any).rows ?? (result as unknown as any[])) as Array<{
+      event_type: string;
+      count: number;
+      last_error: string | null;
+      last_failed_at: Date | string | null;
+    }>;
+
+    const byType: Record<string, { count: number; lastError: string; lastFailedAt: string }> = {};
+    let total = 0;
+    for (const row of rows) {
+      const count = Number(row.count ?? 0);
+      total += count;
+      byType[String(row.event_type)] = {
+        count,
+        lastError: String(row.last_error ?? ""),
+        lastFailedAt: row.last_failed_at ? new Date(row.last_failed_at).toISOString() : "",
+      };
+    }
+    return { total, byType };
+  }
+
+  /**
    * Issue #840: Stream reconciliation rows for a merchant over `[from, to]`.
    * Uses a server-side cursor so large reports (>10k rows) are not buffered.
    */
