@@ -27,6 +27,10 @@ pub const ZERO_CONTRACT_STRKEY: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 mod subscription_lifecycle_test;
 
 #[cfg(test)]
+mod htlc_test;
+
+#[cfg(test)]
+mod treasury_multitoken_test;
 mod payment_link_expiry_test;
 #[cfg(test)]
 mod stream_vesting_test;
