@@ -439,3 +439,20 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
+
+<!-- handsoff-issue-1326 -->
+- #1326: security: settle_dispute_collaboratively does not validate buyer/merchant pubkeys against stored identities
+<!-- handsoff-issue-1334 -->
+- #1334: bug: payment_state_machine allows backward state transition Confirmed → Pending — double-settlement risk
+<!-- handsoff-issue-1321 -->
+- #1321: fix: test.rs defines test_create_payment_idempotency_retry_returns_same_payment twice
+<!-- handsoff-issue-1312 -->
+- #1312: [Bug Bounty][High] settle_dispute_collaboratively accepts any caller-supplied Ed25519 keys — merchant consent bypass, forced refund
+<!-- handsoff-issue-1314 -->
+- #1314: fix: subscription.rs uses Ok() instead of Ok(()) in multiple return sites
+
+<!-- handsoff-issue-1315 -->
+- #1315: fix: subscription.rs uses undefined symbol GRACE_CANCHL in event publish
+
+<!-- handsoff-issue-1316 -->
+- #1316: fix: subscription.rs MIN_DUNNING_BACKOFF_SECS uses a comma as a thousands separator instead of underscore

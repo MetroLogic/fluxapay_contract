@@ -13,10 +13,16 @@ FluxaPay is in active pre-mainnet development. All contract code on the `main` b
 
 **Please do not open a public GitHub issue for security vulnerabilities.**
 
-Use one of these private reporting channels:
+Use the following private reporting channel:
 
-- **Email:** security@fluxapay.com
-- **GitHub Private Security Advisory:** Click **"Report a vulnerability"** on the [Security tab](../../security/advisories/new) of this repository.
+- **GitHub Private Vulnerability Reporting:** If the **"Report a vulnerability"** button is available on the [Security tab](../../security/advisories/new) of this repository, use it to open a private GitHub Security Advisory visible only to you and the maintainers. If the button is not shown, private vulnerability reporting has not yet been enabled by the maintainers — in that case, please contact the maintainers directly (e.g. via a private message to a maintainer listed on the repository) to request a private channel before sharing any details.
+
+> **Note:** The previously listed email address `security@fluxapay.com` is **no longer valid** (the domain does not accept mail). Please do not use it.
+Use GitHub Private Vulnerability Reporting as the primary private channel:
+
+- **GitHub Private Vulnerability Reporting:** Click **"Report a vulnerability"** on the [Security tab](../../security/advisories/new) of this repository. This opens a private GitHub Security Advisory visible only to you and the maintainers.
+
+> Note: The previous `security@fluxapay.com` email address is no longer a working reporting channel. Please use GitHub Private Vulnerability Reporting instead.
 
 Include in your report:
 - Affected contract(s) and function(s)
