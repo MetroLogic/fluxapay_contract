@@ -26,3 +26,5 @@ mod subscription_lifecycle_test;
 
 #[cfg(test)]
 mod payment_link_expiry_test;
+#[cfg(test)]
+mod stream_vesting_test;
