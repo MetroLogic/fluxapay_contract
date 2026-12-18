@@ -23,6 +23,12 @@ import { createHash } from "node:crypto";
 const LEAF_DOMAIN = 0x00;
 const NODE_DOMAIN = 0x01;
 
+/**
+ * Maximum number of leaves allowed in a Merkle batch, matching the on-chain
+ * `MAX_MERKLE_BATCH_LEAVES` limit in `fluxapay/src/merkle_distributor.rs`.
+ */
+export const MAX_BATCH_LEAVES = 10_000;
+
 export interface MerkleLeaf {
   /** Index of this recipient within the distribution (0-based). */
   index: number;
@@ -97,10 +103,23 @@ export function nodeHash(a: Buffer, b: Buffer): Buffer {
  * `fluxapay/src/merkle_distributor_test.rs::build_tree` and the contract's
  * tolerance for non-power-of-two leaf counts — such a node needs no sibling
  * entry in its proof at that level.
+ *
+ * @param leaves - Batch leaves to include in the tree.
+ * @param maxLeaves - Maximum allowed leaf count (defaults to {@link MAX_BATCH_LEAVES},
+ *   the on-chain `MAX_MERKLE_BATCH_LEAVES` limit). Pass a custom value only in
+ *   tests or when syncing with a known contract configuration.
+ * @throws {Error} If `leaves` is empty.
+ * @throws {Error} If `leaves.length` exceeds `maxLeaves`.
  */
-export function buildMerkleTree(leaves: MerkleLeaf[]): MerkleTree {
+export function buildMerkleTree(
+  leaves: MerkleLeaf[],
+  maxLeaves: number = MAX_BATCH_LEAVES,
+): MerkleTree {
   if (leaves.length === 0) {
     throw new Error("cannot build a Merkle tree from an empty leaf set");
+  }
+  if (leaves.length > maxLeaves) {
+    throw new Error(`batch exceeds on-chain leaf limit of ${maxLeaves}`);
   }
   const sorted = [...leaves].sort((a, b) => a.index - b.index);
   const leafHashes = sorted.map(leafHash);

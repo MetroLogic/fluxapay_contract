@@ -38,10 +38,13 @@ import {
   type NetworkProfile,
   FLUXAPAY_CONTRACT_IDS,
   UNSET_CONTRACT_ID,
+  getNetworkConfig,
+  type NetworkConfig,
+  type NetworkName,
 } from "./network-profiles.js";
 
-export { FLUXAPAY_CONTRACT_IDS, UNSET_CONTRACT_ID } from "./network-profiles.js";
-export type { FluxapayContractIds } from "./network-profiles.js";
+export { FLUXAPAY_CONTRACT_IDS, UNSET_CONTRACT_ID, getNetworkConfig } from "./network-profiles.js";
+export type { FluxapayContractIds, NetworkConfig, NetworkName } from "./network-profiles.js";
 export {
   verifyWebhookSignature,
   parseWebhookSignatureHeader,
@@ -2312,7 +2315,34 @@ export class FluxapayClient {
    * `platformSigningKey` when only the secret is configured.
    * @throws {Error} If platformPublicKey or platformSigningKey is not configured.
    */
-  verifyReceipt(receipt: PaymentReceipt): boolean {
+  verifyReceipt(receipt: PaymentReceipt): boolean;
+  /**
+   * On-chain receipt verification (issue #1373).
+   *
+   * Calls the contract's receipt verification entry point (`get_payment`) and
+   * compares the provided receipt hash against the on-chain payment's
+   * transaction/receipt hash.
+   *
+   * @param paymentId - The on-chain payment ID.
+   * @param receiptHash - Receipt hash as a hex string (64 chars, 32 bytes).
+   * @returns `{ valid: boolean; payment: Payment }` where `valid` is true when
+   *          the provided hash matches the on-chain receipt hash.
+   * @throws {Error} If `receiptHash` is not a 64-character hex string.
+   * @throws {FluxapayError} If the contract lookup fails.
+   */
+  verifyReceipt(
+    paymentId: string,
+    receiptHash: string,
+  ): Promise<{ valid: boolean; payment: unknown }>;
+  verifyReceipt(
+    receiptOrPaymentId: PaymentReceipt | string,
+    receiptHash?: string,
+  ): boolean | Promise<{ valid: boolean; payment: unknown }> {
+    if (typeof receiptOrPaymentId === "string") {
+      return this.verifyReceiptOnChain(receiptOrPaymentId, receiptHash ?? "");
+    }
+
+    const receipt = receiptOrPaymentId;
     const publicKey =
       this.config.platformPublicKey ??
       (this.config.platformSigningKey
@@ -2324,6 +2354,52 @@ export class FluxapayClient {
       );
     }
     return verifyReceiptProof(receipt, publicKey);
+  }
+
+  /**
+   * Internal on-chain receipt hash verification.
+   * @param receiptHash - Hex string, 64 chars (32-byte receipt hash).
+   */
+  private async verifyReceiptOnChain(
+    paymentId: string,
+    receiptHash: string,
+  ): Promise<{ valid: boolean; payment: unknown }> {
+    if (!/^[0-9a-fA-F]{64}$/.test(receiptHash)) {
+      throw new Error("receiptHash must be a 64-character hex string (32 bytes)");
+    }
+
+    const payment = await withMappedContractError(() =>
+      (this.contract as any).get_payment({ payment_id: paymentId }),
+    );
+
+    const onChainHash = this.extractReceiptHash(payment);
+    const valid =
+      typeof onChainHash === "string" &&
+      onChainHash.toLowerCase() === receiptHash.toLowerCase();
+
+    return { valid, payment };
+  }
+
+  private extractReceiptHash(payment: any): string | null {
+    const txHash = payment?.transaction_hash ?? payment?.transactionHash;
+    if (!txHash) return null;
+    if (typeof txHash === "string") {
+      const hex = txHash.replace(/^0x/, "");
+      return /^[0-9a-fA-F]{64}$/.test(hex) ? hex.toLowerCase() : null;
+    }
+    if (txHash instanceof Uint8Array || Buffer.isBuffer(txHash)) {
+      return Buffer.from(txHash).toString("hex").toLowerCase();
+    }
+    // Soroban BytesN sometimes exposes as {0:..,1:..} / array-like
+    if (Array.isArray(txHash)) {
+      return Buffer.from(txHash).toString("hex").toLowerCase();
+    }
+    if (typeof txHash?.toString === "function") {
+      const s = String(txHash);
+      const hex = s.replace(/^0x/, "");
+      if (/^[0-9a-fA-F]{64}$/.test(hex)) return hex.toLowerCase();
+    }
+    return null;
   }
 
   /**
