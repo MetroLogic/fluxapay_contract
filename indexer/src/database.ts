@@ -26,6 +26,7 @@ import { AnyEvent } from "./types";
 import * as schema from "./schema";
 import {
   contractEvents,
+  contractMetrics,
   payments,
   refunds,
   disputes,
@@ -151,6 +152,22 @@ export class Database implements SettlementStore {
         console.log(`Event ${event.id} already processed, skipping...`);
         return false;
       }
+
+      await tx
+        .insert(contractMetrics)
+        .values({
+          contractId: event.contractId || "unknown",
+          eventType: fullEventType,
+          count: 1n,
+          lastSeenAt: new Date(event.timestamp * 1000),
+        })
+        .onConflictDoUpdate({
+          target: [contractMetrics.contractId, contractMetrics.eventType],
+          set: {
+            count: sql`${contractMetrics.count} + 1`,
+            lastSeenAt: new Date(event.timestamp * 1000),
+          },
+        });
 
       await this.storeTypedEventDrizzle(table, event, tx);
 
@@ -1393,6 +1410,34 @@ export class Database implements SettlementStore {
       .from(contractEvents)
       .groupBy(contractEvents.eventType);
     return Object.fromEntries(rows.map((r) => [r.event_type, Number(r.count)]));
+  }
+
+  async getContractMetrics(contractIds?: string[]): Promise<Array<{
+    contract_id: string;
+    event_type: string;
+    count: number;
+    last_seen_at: Date;
+  }>> {
+    const conditions = [];
+    if (contractIds && contractIds.length > 0) {
+      conditions.push(inArray(contractMetrics.contractId, contractIds));
+    }
+    const rows = await this.db
+      .select({
+        contract_id: contractMetrics.contractId,
+        event_type: contractMetrics.eventType,
+        count: contractMetrics.count,
+        last_seen_at: contractMetrics.lastSeenAt,
+      })
+      .from(contractMetrics)
+      .where(conditions.length ? and(...conditions) : undefined)
+      .orderBy(asc(contractMetrics.contractId), asc(contractMetrics.eventType));
+    return rows.map((r) => ({
+      contract_id: r.contract_id,
+      event_type: r.event_type,
+      count: Number(r.count),
+      last_seen_at: r.last_seen_at,
+    }));
   }
 
   // ── Dead-Letter Queue Operations (Issue #617) ──────────────────────────

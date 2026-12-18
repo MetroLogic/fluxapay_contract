@@ -868,6 +868,15 @@ export function createServer(
   // All subsequent routes require API-key authentication
   app.use(requireApiKey);
 
+  app.get("/v1/metrics/contracts", async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const metrics = await (database as any).getContractMetrics();
+      res.status(200).json({ metrics });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.get(
     "/v1/subscriptions/metrics",
     requireScope("read:analytics"),

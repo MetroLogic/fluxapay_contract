@@ -575,6 +575,15 @@ paths:
       responses:
         default:
           $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/metrics/contracts:
+    get:
+      x-indexer: true
+      tags: [Metrics]
+      summary: Get per-contract event count metrics
+      description: Returns aggregated event counts by contract ID and event type. Requires API key authentication.
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
   /webhooks/public-key:
     get:
       x-indexer: true
