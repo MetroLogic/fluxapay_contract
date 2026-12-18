@@ -26,6 +26,7 @@ import { AnyEvent } from "./types";
 import * as schema from "./schema";
 import {
   contractEvents,
+  contractMetrics,
   payments,
   refunds,
   disputes,
@@ -132,11 +133,12 @@ export class Database implements SettlementStore {
     return this.db.transaction(async (tx) => {
       const [eventType, eventSubtype] = event.topic;
       const table = this.getTableName(eventType, eventSubtype);
+      const fullEventType = eventSubtype ? `${eventType}/${eventSubtype}` : eventType;
       const inserted = await tx
         .insert(contractEvents)
         .values({
           eventId: event.id,
-          eventType,
+          eventType: fullEventType,
           ledger: event.ledger,
           txHash: event.txHash,
           timestamp: new Date(event.timestamp * 1000),
@@ -150,6 +152,22 @@ export class Database implements SettlementStore {
         console.log(`Event ${event.id} already processed, skipping...`);
         return false;
       }
+
+      await tx
+        .insert(contractMetrics)
+        .values({
+          contractId: event.contractId || "unknown",
+          eventType: fullEventType,
+          count: 1n,
+          lastSeenAt: new Date(event.timestamp * 1000),
+        })
+        .onConflictDoUpdate({
+          target: [contractMetrics.contractId, contractMetrics.eventType],
+          set: {
+            count: sql`${contractMetrics.count} + 1`,
+            lastSeenAt: new Date(event.timestamp * 1000),
+          },
+        });
 
       await this.storeTypedEventDrizzle(table, event, tx);
 
@@ -1349,6 +1367,38 @@ export class Database implements SettlementStore {
     return { events, next_cursor };
   }
 
+  async getEventsForSSE(options: {
+    eventTypes?: string[];
+    limit?: number;
+  } = {}): Promise<Array<{
+    event_id: string;
+    event_type: string;
+    ledger: number;
+    data: unknown;
+    contract_id: string | null;
+    timestamp: Date;
+  }>> {
+    const conditions = [];
+    if (options.eventTypes && options.eventTypes.length > 0) {
+      // Filter at the database query level (not after loading all events).
+      conditions.push(inArray(contractEvents.eventType, options.eventTypes));
+    }
+
+    return this.db
+      .select({
+        event_id: contractEvents.eventId,
+        event_type: contractEvents.eventType,
+        ledger: contractEvents.ledger,
+        data: contractEvents.data,
+        contract_id: contractEvents.contractId,
+        timestamp: contractEvents.timestamp,
+      })
+      .from(contractEvents)
+      .where(conditions.length ? and(...conditions) : undefined)
+      .orderBy(desc(contractEvents.ledger), desc(contractEvents.id))
+      .limit(options.limit ?? 100);
+  }
+
   async checkHealth(): Promise<{ healthy: boolean; database: string; details?: string }> {
     try {
       await this.db.execute(sql`SELECT 1`);
@@ -1381,6 +1431,34 @@ export class Database implements SettlementStore {
       .from(contractEvents)
       .groupBy(contractEvents.eventType);
     return Object.fromEntries(rows.map((r) => [r.event_type, Number(r.count)]));
+  }
+
+  async getContractMetrics(contractIds?: string[]): Promise<Array<{
+    contract_id: string;
+    event_type: string;
+    count: number;
+    last_seen_at: Date;
+  }>> {
+    const conditions = [];
+    if (contractIds && contractIds.length > 0) {
+      conditions.push(inArray(contractMetrics.contractId, contractIds));
+    }
+    const rows = await this.db
+      .select({
+        contract_id: contractMetrics.contractId,
+        event_type: contractMetrics.eventType,
+        count: contractMetrics.count,
+        last_seen_at: contractMetrics.lastSeenAt,
+      })
+      .from(contractMetrics)
+      .where(conditions.length ? and(...conditions) : undefined)
+      .orderBy(asc(contractMetrics.contractId), asc(contractMetrics.eventType));
+    return rows.map((r) => ({
+      contract_id: r.contract_id,
+      event_type: r.event_type,
+      count: Number(r.count),
+      last_seen_at: r.last_seen_at,
+    }));
   }
 
   // ── Dead-Letter Queue Operations (Issue #617) ──────────────────────────

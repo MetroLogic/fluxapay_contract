@@ -656,7 +656,10 @@ export function createServer(
 
     const eventTypes =
       typeof req.query.event_types === "string"
-        ? req.query.event_types.split(",").map((s) => s.trim())
+        ? req.query.event_types
+            .split(",")
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0)
         : undefined;
 
     // Issue #1039: optional narrowing to one payment's or dispute's events,
@@ -665,6 +668,17 @@ export function createServer(
       typeof req.query.payment_id === "string" ? req.query.payment_id : undefined;
     const disputeId =
       typeof req.query.dispute_id === "string" ? req.query.dispute_id : undefined;
+
+    // Send stored events matching the filter at the database query level.
+    if (typeof (database as any).getEventsForSSE === "function") {
+      const stored = await (database as any).getEventsForSSE({
+        eventTypes: eventTypes && eventTypes.length > 0 ? eventTypes : undefined,
+        limit: 100,
+      });
+      for (const ev of stored as Array<{ event_type: string; data: unknown }>) {
+        res.write(`event: ${ev.event_type}\ndata: ${JSON.stringify(ev.data ?? {})}\n\n`);
+      }
+    }
 
     const clientId = `${merchantId}-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     sseManager.registerClient(clientId, merchantId, res, eventTypes, { paymentId, disputeId });
@@ -922,6 +936,15 @@ export function createServer(
 
   // All subsequent routes require API-key authentication
   app.use(requireApiKey);
+
+  app.get("/v1/metrics/contracts", async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const metrics = await (database as any).getContractMetrics();
+      res.status(200).json({ metrics });
+    } catch (error) {
+      next(error);
+    }
+  });
 
   app.get(
     "/v1/subscriptions/metrics",

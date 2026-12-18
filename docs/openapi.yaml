@@ -526,6 +526,25 @@ paths:
       x-indexer: true
       tags: [Events]
       summary: Stream indexed events over server-sent events
+      parameters:
+        - in: query
+          name: event_types
+          schema:
+            type: string
+          required: false
+          description: Comma-separated event types to filter (for example PAYMENT/CONFIRMED,REFUND/PROCESSED). When provided, only matching event types are returned/streamed.
+        - in: query
+          name: payment_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single payment.
+        - in: query
+          name: dispute_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single dispute.
       responses:
         default:
           $ref: '#/components/responses/IndexerRouteResponse'
@@ -534,6 +553,34 @@ paths:
       x-indexer: true
       tags: [Events]
       summary: Stream indexed events over server-sent events (legacy alias)
+      parameters:
+        - in: query
+          name: event_types
+          schema:
+            type: string
+          required: false
+          description: Comma-separated event types to filter (for example PAYMENT/CONFIRMED,REFUND/PROCESSED).
+        - in: query
+          name: payment_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single payment.
+        - in: query
+          name: dispute_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single dispute.
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/metrics/contracts:
+    get:
+      x-indexer: true
+      tags: [Metrics]
+      summary: Get per-contract event count metrics
+      description: Returns aggregated event counts by contract ID and event type. Requires API key authentication.
       responses:
         default:
           $ref: '#/components/responses/IndexerRouteResponse'

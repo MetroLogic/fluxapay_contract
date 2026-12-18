@@ -12,6 +12,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   serial,
   text,
   timestamp,
@@ -249,6 +250,20 @@ export const merchantInvoiceSequences = pgTable("merchant_invoice_sequences", {
   nextNumber: integer("next_number").notNull().default(1),
 });
 
+
+export const contractMetrics = pgTable(
+  "contract_metrics",
+  {
+    contractId: varchar("contract_id", { length: 255 }).notNull(),
+    eventType: varchar("event_type", { length: 100 }).notNull(),
+    count: bigint("count", { mode: "bigint" }).notNull().default(0n),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.contractId, t.eventType] }),
+    contractIdIdx: index("idx_contract_metrics_contract_id").on(t.contractId),
+  }),
+);
 export const deadLetterEvents = pgTable("dead_letter_events", {
   id: serial("id").primaryKey(),
   eventId: varchar("event_id", { length: 255 }).notNull().unique(),
