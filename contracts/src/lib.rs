@@ -23,3 +23,6 @@ mod subscription_lifecycle_test;
 
 #[cfg(test)]
 mod router_allowlist_test;
+
+#[cfg(test)]
+mod escalate_disputes_test;
