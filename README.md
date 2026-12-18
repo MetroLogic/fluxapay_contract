@@ -440,6 +440,8 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
 
+<!-- handsoff-issue-1339 -->
+- #1339: bug: settlement_test.rs uses hardcoded absolute timestamps — tests are fragile to env initialization changes
 <!-- handsoff-issue-1326 -->
 - #1326: security: settle_dispute_collaboratively does not validate buyer/merchant pubkeys against stored identities
 <!-- handsoff-issue-1334 -->
