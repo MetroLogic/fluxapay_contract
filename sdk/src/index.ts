@@ -38,10 +38,13 @@ import {
   type NetworkProfile,
   FLUXAPAY_CONTRACT_IDS,
   UNSET_CONTRACT_ID,
+  getNetworkConfig,
+  type NetworkConfig,
+  type NetworkName,
 } from "./network-profiles.js";
 
-export { FLUXAPAY_CONTRACT_IDS, UNSET_CONTRACT_ID } from "./network-profiles.js";
-export type { FluxapayContractIds } from "./network-profiles.js";
+export { FLUXAPAY_CONTRACT_IDS, UNSET_CONTRACT_ID, getNetworkConfig } from "./network-profiles.js";
+export type { FluxapayContractIds, NetworkConfig, NetworkName } from "./network-profiles.js";
 export {
   verifyWebhookSignature,
   parseWebhookSignatureHeader,
