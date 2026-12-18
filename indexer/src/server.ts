@@ -8,6 +8,7 @@ import {
   getPlatformEd25519PublicKey,
   registerWebhookRoutes,
   startWebhookRetryDaemon,
+  PendingWebhookRetryScheduler,
   WebhookStore,
 } from "./webhooks";
 import { getCachedRate } from "./fx-rate-cache";
@@ -1411,6 +1412,8 @@ export function createServer(
   return app;
 }
 
+const pendingWebhookRetrySchedulers = new WeakMap<HttpServer, PendingWebhookRetryScheduler>();
+
 export async function startServer(
   database: Database,
   port = parseInt(process.env.PORT || process.env.INDEXER_API_PORT || "3001", 10),
@@ -1426,11 +1429,16 @@ export async function startServer(
     rpcReadinessCheck,
   );
   // Issue #961: automatic webhook delivery retry with exponential backoff.
-  const retryDaemon = startWebhookRetryDaemon(new WebhookStore(database.getPool()));
+  const webhookStore = new WebhookStore(database.getPool());
+  const retryDaemon = startWebhookRetryDaemon(webhookStore);
+  // Issue #1363: DB is source of truth for pending retries; recover on startup.
+  const pendingRetryScheduler = new PendingWebhookRetryScheduler(webhookStore);
+  await pendingRetryScheduler.recoverPendingRetries();
   const server = app.listen(port, () => {
     console.log(`Indexer REST API listening on port ${port}`);
   });
   webhookRetryDaemons.set(server, retryDaemon);
+  pendingWebhookRetrySchedulers.set(server, pendingRetryScheduler);
   return server;
 }
 
@@ -1440,6 +1448,7 @@ export function closeServer(server: HttpServer): Promise<void> {
 
   const retryDaemon = webhookRetryDaemons.get(server);
   retryDaemon?.stop();
+  pendingWebhookRetrySchedulers.get(server)?.stop();
   sseManager.closeAll();
 
   const listenerClosure = new Promise<void>((resolve, reject) => {

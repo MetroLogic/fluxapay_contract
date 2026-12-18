@@ -141,6 +141,19 @@ export function createReplayWebhookDispatcher(
     for (const endpoint of endpoints) {
       const { attempt } = await deliverOnce(endpoint, envelope, 1, { fetch });
       await store.recordAttempt(attempt);
+      // Issue #1363: persist failed deliveries as pending retries in DB.
+      if (!attempt.success && typeof (store as any).enqueuePendingWebhookRetry === "function") {
+        await (store as any).enqueuePendingWebhookRetry({
+          endpointId: endpoint.id,
+          eventType: envelope.type,
+          paymentId: (envelope.data as any).payment_id ?? null,
+          payload: envelope,
+          nextRetryAt: new Date(Date.now() + 60_000),
+          retryCount: 1,
+          error: attempt.responseBody,
+          livemode: envelope.livemode,
+        });
+      }
     }
   };
 }
