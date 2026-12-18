@@ -4,6 +4,9 @@ export type { FluxapayProviderProps } from "./FluxapayProvider.js";
 export { useAsync } from "./useAsync.js";
 export type { AsyncState } from "./useAsync.js";
 
+export { useFeeEstimate } from "./useFeeEstimate.js";
+export type { UseFeeEstimateResult } from "./useFeeEstimate.js";
+
 export {
   usePayment,
   useMerchant,

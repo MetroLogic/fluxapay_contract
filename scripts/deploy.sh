@@ -54,6 +54,30 @@ esac
 
 export STELLAR_NETWORK="$NETWORK"
 
+# Check whether PaymentProcessor is already initialized before invoking
+# initialize, so re-running the deployment script is idempotent.
+# Uses the contract's `is_initialized` view when a contract id is available.
+check_initialized() {
+  local contract_id="${PAYMENT_PROCESSOR_ID:-}"
+  if [[ -z "$contract_id" ]]; then
+    return 1
+  fi
+  if ! command -v stellar >/dev/null 2>&1; then
+    return 1
+  fi
+  local result
+  result="$(stellar contract invoke \
+    --id "$contract_id" \
+    --network "$STELLAR_NETWORK" \
+    -- is_initialized 2>/dev/null || true)"
+  [[ "$result" == "true" ]]
+}
+
+if check_initialized; then
+  echo "PaymentProcessor ($PAYMENT_PROCESSOR_ID) is already initialized; skipping initialize."
+  export SKIP_INITIALIZE="true"
+fi
+
 # Delegate to the original deployment implementation, which reads
 # STELLAR_NETWORK from the environment.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

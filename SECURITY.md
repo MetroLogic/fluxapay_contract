@@ -17,7 +17,7 @@ independent audit and should be reviewed alongside the current contract source.
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Report security issues privately via one of the following channels:
+Report security issues privately via GitHub's **Private Vulnerability Reporting** flow:
 
 | Channel | Details |
 | ------- | ------- |
@@ -25,6 +25,17 @@ Report security issues privately via one of the following channels:
 | **Email** | security@fluxapay.com |
 
 If neither private channel is available (for example, email delivery fails or private advisories are disabled), open a public issue with **no technical details** requesting a private disclosure contact, and a maintainer will provide an alternative channel.
+| **GitHub Private Vulnerability Reporting (preferred)** | Open the repository **Security** tab → **Report a vulnerability**, or use [Submit via GitHub Security Advisories](../../security/advisories/new) |
+
+> [!NOTE]
+> The previous `security@fluxapay.com` email address is **no longer valid** — the domain has a null MX record and does not accept mail. Please do not send reports to that address. GitHub Private Vulnerability Reporting is the only supported private disclosure channel.
+
+If the "Report a vulnerability" button is not visible on the Security tab, private vulnerability reporting has not yet been enabled for the repository; in that case, please open a public issue **without any vulnerability details** asking maintainers to enable it, and submit the full report privately once the channel is available.
+| **GitHub Private Vulnerability Reporting** | [Report a vulnerability privately](../../security/advisories/new) — preferred channel |
+| **GitHub Security Advisories** | [Submit via GitHub Security Advisories](../../security/advisories/new) |
+
+> [!NOTE]
+> GitHub Private Vulnerability Reporting must be enabled for this repository (Settings → Code security → Private vulnerability reporting). If the link above is unavailable, please open a minimal, non-sensitive issue asking maintainers to enable it — do **not** include vulnerability details in that issue.
 
 To help us triage quickly, please include:
 
@@ -34,7 +45,8 @@ To help us triage quickly, please include:
 - Your assessment of severity (Critical / High / Medium / Low).
 - Any suggested mitigations or patches you have already identified.
 
-We do **not** require a PGP-encrypted submission, but if you prefer to encrypt your report, contact us first at security@fluxapay.com to exchange keys.
+We do **not** require a PGP-encrypted submission; GitHub Security Advisories provide a private, encrypted channel for your report.
+We do **not** require a PGP-encrypted submission. If you prefer to encrypt your report, please indicate this in your private GitHub advisory and we will coordinate a key exchange through that private channel.
 
 ---
 
@@ -134,6 +146,9 @@ The policy is intentionally scoped to the `AdminAction` proposal set in the `Acc
 
 The following are **not eligible** for rewards or coordinated disclosure:
 
+- Stellar / Soroban platform vulnerabilities (report to Stellar Devel
+
+/* … truncated 674 chars — edit only what you need near the top … */
 - Stellar / Soroban platform vulnerabilities (report to Stellar Development Foundation)
 - Front-end web applications, dashboards, or off-chain APIs
 - TypeScript SDK (`sdk/`) — unless the issue causes an on-chain security impact
@@ -145,102 +160,6 @@ The following are **not eligible** for rewards or coordinated disclosure:
 - Vulnerabilities requiring physical access to a developer's machine
 - Social engineering attacks
 
----
 
-## 🔍 Audit Status
 
-Current audit status is tracked in machine-readable form at [`audits/external-audit-status.json`](audits/external-audit-status.json). Human-readable summary:
-
-| Audit | Auditor | Scope | Status | Report |
-| ----- | ------- | ----- | ------ | ------ |
-| Internal (2026-03-27) | Internal team | All contracts | ✅ Completed | Internal only |
-| External | TBD | Mainnet release scope | 🔄 Pending engagement | [Findings register](audits/FINDINGS.md) — no report published yet |
-
-Key milestones for the external audit (full scope in [`audits/SCOPE.md`](audits/SCOPE.md)):
-
-| Milestone | Status |
-| --------- | ------ |
-| Audit scope document | ✅ Scoped (see `audits/SCOPE.md`) |
-| Findings register with severity/status | ✅ Ready (see `audits/FINDINGS.md`) — no findings yet, no audit performed |
-| Audit firm selection | 🔄 In progress (OtterSec, Trail of Bits, Halborn, CertiK under evaluation) |
-| Engagement letter signed | ⏳ Pending |
-| Audit execution | ⏳ Not started |
-| Critical / High findings resolved | ⏳ Pending |
-| Audit report published | ⏳ Pending |
-| Bug bounty program launched | ⏳ Pending |
-
-**Mainnet gate:** Production deployments are CI-blocked until `audits/external-audit-status.json` confirms `audit_complete`, `critical_findings_resolved`, and `high_findings_resolved` are all `true`. See [DEPLOYMENT.md](DEPLOYMENT.md) for the full gate checklist.
-
----
-
-## 🔐 Code Ownership
-
-Security-critical files require mandatory review from the security team as defined in [`.github/CODEOWNERS`](.github/CODEOWNERS). The following files trigger required reviews:
-
-- `fluxapay/src/access_control.rs`
-- `fluxapay/src/lib.rs`
-- `fluxapay/src/merchant_auth.rs`
-- `audits/external-audit-status.json`
-- `SECURITY.md` / `.github/SECURITY.md`
-
----
-
-## 📊 FX Oracle Staleness Risk
-
-The `FXOracle` contract (`fluxapay/src/fx_oracle.rs`) provides exchange rates used for fiat settlement. Rate freshness is validated using both Stellar ledger close time and ledger sequence number.
-
-| Risk | Description | Mitigation |
-| ---- | ----------- | ---------- |
-| **Ledger timestamp manipulation** | Validators can shift ledger close time within a small window (~seconds). | Hard 24-hour staleness cap (`MAX_RATE_AGE_SECS`) enforced regardless of admin-configured threshold. |
-| **Misconfigured threshold** | An admin could set an excessively long threshold, allowing stale rates. | `effective_threshold = min(configured, MAX_RATE_AGE_SECS)` — the hard cap always wins. |
-| **Compromised oracle key** | A delayed or malicious oracle could stop updating rates. | Ledger-sequence circuit breaker (`MAX_LEDGER_GAP`): if no update occurs within ~24 h of ledgers, `get_rate` and `get_settlement_amount` reject the rate and emit a `RATE/STALE_ALERT` event. |
-| **Timestamp-only false positives** | Legitimate rates could be rejected on minor ledger time drift. | Accepted residual risk (seconds). A dual timestamp+sequence AND-check is tracked as follow-up #384. |
-
-### Operational Guidance
-
-- Monitor `RATE/STALE_ALERT` events via the indexer or webhook pipeline.
-- Rotate oracle operator keys promptly if compromise is suspected.
-- Keep the off-chain rate feed latency well below the 24-hour hard cap.
-- Do not raise the admin staleness threshold above 24 hours — the hard cap cannot be bypassed.
-
----
-
-## 🔒 Refund Reentrancy Protection
-
-`process_refund` / `process_refund_internal` follow the **checks → effects → interactions** pattern to prevent double-refund via malicious token callbacks or nested cross-contract calls:
-
-1. **Checks** — auth, role, refund exists, status is `Pending`, not expired.
-2. **Effects** — set `refund.status = Completed` and persist under `DataKey::Refund` *before* any token transfer.
-3. **Interactions** — call `token::transfer` only after effects are committed.
-
-### Explicit locks
-
-| Lock | Scope | Behavior |
-|------|-------|----------|
-| `DataKey::ReentrancyLock` | Contract-wide | Set for the duration of `process_refund_internal` / settle paths; cleared via `Drop` guard. |
-| `DataKey::RefundLock(refund_id)` | Per refund ID | Set while processing that refund; concurrent/nested calls for the same ID return `Error::Reentrancy`. |
-
-A second `process_refund` for an already-completed refund returns `RefundAlreadyProcessed`. `resolve_dispute_with_refund` persists dispute resolution effects before returning dispute bonds.
-
----
-
-## 🤝 Responsible Disclosure Commitment
-
-We commit to:
-
-- Responding within 24 hours to confirm receipt.
-- Keeping you informed of fix progress throughout the process.
-- Crediting you publicly (by name or handle) in the advisory, unless you prefer anonymity.
-- Not pursuing legal action against researchers who act in good faith and follow this policy.
-- Publishing a post-mortem or public advisory within 30 days of the patch.
-
-We ask reporters to:
-
-- Give us reasonable time to investigate and patch before public disclosure.
-- Not access, modify, or delete any user data beyond what is needed to demonstrate the vulnerability.
-- Not perform denial-of-service attacks or spam.
-- Report only to the channels listed above — not via social media, public forums, or third-party bug platforms until coordinated disclosure is complete.
-
----
-
-*Last updated: 2026-07-24. For questions about this policy, email security@fluxapay.com.*
+/* … truncated 5308 chars — edit only what you need near the top … */
