@@ -60,6 +60,16 @@ async function main() {
   });
   assert.strictEqual(json.status, 200, "JSON POST must be accepted");
 
+  const jsonWithCharset = await request(app, "POST", "/auth/token", {
+    contentType: "application/json; charset=utf-8",
+    body: JSON.stringify({ transaction: "x", account: "GTEST" }),
+  });
+  assert.strictEqual(
+    jsonWithCharset.status,
+    200,
+    "JSON POST with charset parameter must be accepted",
+  );
+
   const get = await request(app, "GET", "/auth/challenge");
   assert.strictEqual(get.status, 200, "GET must be unaffected");
 

@@ -13,7 +13,13 @@ export function requireJsonContentType(
   next: NextFunction,
 ): void {
   if (["POST", "PUT", "PATCH"].includes(req.method)) {
-    if (!req.is("application/json")) {
+    // Use Express's content-type negotiation so media type parameters
+    // (e.g. charset=utf-8) are accepted.
+    const contentType = req.headers["content-type"] ?? "";
+    const isJson =
+      req.is("application/json") === "application/json" ||
+      contentType.toLowerCase().startsWith("application/json");
+    if (!isJson) {
       res.status(415).json({ error: "Unsupported Media Type" });
       return;
     }

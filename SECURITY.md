@@ -21,6 +21,10 @@ Report security issues privately via GitHub's **Private Vulnerability Reporting*
 
 | Channel | Details |
 | ------- | ------- |
+| **GitHub Private Advisory** | [Submit via GitHub Security Advisories](../../security/advisories/new) (preferred when enabled) |
+| **Email** | security@fluxapay.com |
+
+If neither private channel is available (for example, email delivery fails or private advisories are disabled), open a public issue with **no technical details** requesting a private disclosure contact, and a maintainer will provide an alternative channel.
 | **GitHub Private Vulnerability Reporting (preferred)** | Open the repository **Security** tab → **Report a vulnerability**, or use [Submit via GitHub Security Advisories](../../security/advisories/new) |
 
 > [!NOTE]
