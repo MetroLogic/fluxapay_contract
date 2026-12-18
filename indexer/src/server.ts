@@ -1311,6 +1311,15 @@ export function createServer(
     }
   });
 
+  app.get("/v1/dlq/status", async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const status = await database.getDlqStatus();
+      res.status(200).json(status);
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post("/admin/replay-dlq", requireScope("admin"), async (_req: Request, res: Response, next: NextFunction) => {
     try {
       if (!replayDlqHandler) {
