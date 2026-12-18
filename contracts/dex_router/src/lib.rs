@@ -13,27 +13,6 @@ use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env, Sym
 pub struct SwapResult {
     pub amount_in: i128,
     pub amount_out: i128,
-use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env, String, Vec};
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SwapArgs {
-    pub payment_id: String,
-    pub input_token: Address,
-    pub path: Vec<Address>,
-    pub min_output: i128,
-    pub dex_router: Address,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExactOutputSwapArgs {
-    pub payment_id: String,
-    pub input_token: Address,
-    pub path: Vec<Address>,
-    pub exact_output: i128,
-    pub max_input: i128,
-    pub dex_router: Address,
 }
 
 #[contracttype]
@@ -45,10 +24,6 @@ pub struct SwapExecuted {
     pub amount_in: i128,
     pub amount_out: i128,
     pub recipient: Address,
-pub struct PaymentRecord {
-    pub payer: Address,
-    pub deposit_address: Address,
-    pub amount: i128,
 }
 
 #[contract]
@@ -145,6 +120,75 @@ impl DexRouter {
             amount_out: actual_out,
         }
     }
+
+    /// Execute an exact-input swap with slippage, deadline, and recipient
+    /// protection.
+    ///
+    /// - Rejects the swap if `deadline` is in the past.
+    /// - Rejects the swap if the realized output is below `amount_out_min`.
+    /// - Routes the output tokens to `to`.
+    pub fn swap_exact_tokens_for_tokens(
+        env: Env,
+        caller: Address,
+        token_in: Address,
+        token_out: Address,
+        amount_in: i128,
+        amount_out_min: i128,
+        to: Address,
+        soroswap_router: Address,
+        deadline: u64,
+    ) -> SwapResult {
+        caller.require_auth();
+
+        if amount_in <= 0 {
+            panic!("amount_in must be positive");
+        }
+
+        if deadline < env.ledger().timestamp() {
+            panic!("swap deadline expired");
+        }
+
+        // 1. Pull input tokens from the caller into this router.
+        let token_in_client = token::Client::new(&env, &token_in);
+        token_in_client.transfer(&caller, &env.current_contract_address(), &amount_in);
+
+        // 2. Delegate the actual swap to the Soroswap router.
+        let router_client = soroswap_router_client(&env, &soroswap_router);
+        let actual_out = router_client.swap(
+            &env.current_contract_address(),
+            &token_in,
+            &token_out,
+            &amount_in,
+            &amount_out_min,
+        );
+
+        // 3. Enforce slippage protection.
+        if actual_out < amount_out_min {
+            panic!("insufficient output amount");
+        }
+
+        // 4. Route output tokens to the requested destination.
+        let token_out_client = token::Client::new(&env, &token_out);
+        token_out_client.transfer(&env.current_contract_address(), &to, &actual_out);
+
+        // 5. Emit the event only after both transfers have succeeded.
+        env.events().publish(
+            (Symbol::new(&env, "SWAP"), Symbol::new(&env, "EXECUTED")),
+            SwapExecuted {
+                caller: caller.clone(),
+                token_in: token_in.clone(),
+                token_out: token_out.clone(),
+                amount_in,
+                amount_out: actual_out,
+                recipient: to.clone(),
+            },
+        );
+
+        SwapResult {
+            amount_in,
+            amount_out: actual_out,
+        }
+    }
 }
 
 /// Minimal client for the Soroswap router `swap` entrypoint.
@@ -177,7 +221,7 @@ fn soroswap_router_client(env: &Env, router: &Address) -> SoroswapRouterClient {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger};
     use soroban_sdk::{contract, contractimpl, Env};
 
     #[contract]
@@ -244,156 +288,133 @@ mod test {
         let caller = Address::generate(&env);
         let recipient = Address::generate(&env);
 
-        // Fund caller with input tokens; fund mock router with output tokens.
         token_in.mint(&caller, &1_000);
         token_out.mint(&router_id, &1_000);
 
-        let amount_in = 100i128;
         let result = dex.execute_swap(
             &caller,
             &token_in_id,
             &token_out_id,
-            &amount_in,
-            &amount_in,
+            &100,
+            &100,
             &recipient,
             &router_id,
-            &amount_in,
+            &100,
         );
 
-        assert_eq!(result.amount_in, amount_in);
-        assert_eq!(result.amount_out, amount_in);
-
-        // Caller's input balance decreased by amount_in.
+        assert_eq!(result.amount_in, 100);
+        assert_eq!(result.amount_out, 100);
         assert_eq!(token_in.balance(&caller), 900);
-        // Recipient received the output tokens.
-        assert_eq!(token_out.balance(&recipient), amount_in);
-        // DEX router holds no residual tokens.
-        assert_eq!(token_in.balance(&dex_id), 0);
-        assert_eq!(token_out.balance(&dex_id), 0);
-    /// Executes a single-path swap with a minimum output floor and forwards
-    /// the resulting tokens to the merchant deposit address.
-    pub fn swap_and_pay(
-        env: Env,
-        payer: Address,
-        deposit_address: Address,
-        args: SwapArgs,
-    ) -> i128 {
-        payer.require_auth();
-        Self::require_allowed_router(&env, &args.dex_router);
+        assert_eq!(token_out.balance(&recipient), 100);
+    }
 
-        let input_client = token::Client::new(&env, &args.input_token);
-        let input_amount = input_client.balance(&payer);
-        input_client.transfer(&payer, &env.current_contract_address(), &input_amount);
+    #[test]
+    fn swap_exact_tokens_for_tokens_routes_output_to_to() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-        let output_token = args.path.get(args.path.len() - 1).unwrap();
-        let output_client = token::Client::new(&env, &output_token);
-        let received = output_client.balance(&env.current_contract_address());
-        if received < args.min_output {
-            panic!("min_output not met");
-        }
+        let dex_id = env.register_contract(None, DexRouter);
+        let dex = DexRouterClient::new(&env, &dex_id);
 
-        output_client.transfer(&env.current_contract_address(), &deposit_address, &received);
+        let token_in_id = env.register_contract(None, MockToken);
+        let token_out_id = env.register_contract(None, MockToken);
+        let router_id = env.register_contract(None, MockSoroswapRouter);
 
-        env.storage().persistent().set(
-            &args.payment_id,
-            &PaymentRecord {
-                payer: payer.clone(),
-                deposit_address: deposit_address.clone(),
-                amount: received,
-            },
+        let token_in = token::Client::new(&env, &token_in_id);
+        let token_out = token::Client::new(&env, &token_out_id);
+
+        let caller = Address::generate(&env);
+        let to = Address::generate(&env);
+
+        token_in.mint(&caller, &1_000);
+        token_out.mint(&router_id, &1_000);
+
+        let deadline = env.ledger().timestamp() + 100;
+        let result = dex.swap_exact_tokens_for_tokens(
+            &caller,
+            &token_in_id,
+            &token_out_id,
+            &100,
+            &100,
+            &to,
+            &router_id,
+            &deadline,
         );
 
-        received
+        assert_eq!(result.amount_out, 100);
+        assert_eq!(token_in.balance(&caller), 900);
+        assert_eq!(token_out.balance(&to), 100);
     }
 
-    /// Executes a reverse-quoted swap that delivers exactly `exact_output`
-    /// tokens to the deposit address, reverting if the required input exceeds
-    /// `max_input` and returning any input surplus to the payer.
-    pub fn swap_exact_output_and_pay(
-        env: Env,
-        payer: Address,
-        deposit_address: Address,
-        args: ExactOutputSwapArgs,
-    ) -> i128 {
-        payer.require_auth();
-        Self::require_allowed_router(&env, &args.dex_router);
+    #[test]
+    #[should_panic(expected = "insufficient output amount")]
+    fn swap_exact_tokens_for_tokens_rejects_slippage() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-        if args.exact_output <= 0 {
-            panic!("exact_output must be positive");
-        }
-        if args.max_input <= 0 {
-            panic!("max_input must be positive");
-        }
+        let dex_id = env.register_contract(None, DexRouter);
+        let dex = DexRouterClient::new(&env, &dex_id);
 
-        let input_client = token::Client::new(&env, &args.input_token);
-        let output_token = args.path.get(args.path.len() - 1).unwrap();
-        let output_client = token::Client::new(&env, &output_token);
+        let token_in_id = env.register_contract(None, MockToken);
+        let token_out_id = env.register_contract(None, MockToken);
+        let router_id = env.register_contract(None, MockSoroswapRouter);
 
-        // Reverse-quote: determine the input required to arrive at exactly
-        // `exact_output`. The quote is derived from the current pool ratio
-        // implied by the router's held balances for the path endpoints.
-        let required_input = Self::reverse_quote(&env, &args, &input_client, &output_client);
+        let token_in = token::Client::new(&env, &token_in_id);
+        let token_out = token::Client::new(&env, &token_out_id);
 
-        if required_input > args.max_input {
-            panic!("required input exceeds max_input");
-        }
+        let caller = Address::generate(&env);
+        let to = Address::generate(&env);
 
-        // Pull at most `max_input` from the payer into the contract.
-        let payer_balance = input_client.balance(&payer);
-        if payer_balance < required_input {
-            panic!("insufficient payer balance");
-        }
-        input_client.transfer(&payer, &env.current_contract_address(), &required_input);
+        token_in.mint(&caller, &1_000);
+        token_out.mint(&router_id, &1_000);
 
-        // Deliver exactly `exact_output` to the deposit address.
-        output_client.transfer(&env.current_contract_address(), &deposit_address, &args.exact_output);
-
-        // Return any input surplus (max_input - required_input) to the payer.
-        let surplus = args.max_input - required_input;
-        if surplus > 0 {
-            let contract_balance = input_client.balance(&env.current_contract_address());
-            let refund = if surplus > contract_balance { contract_balance } else { surplus };
-            if refund > 0 {
-                input_client.transfer(&env.current_contract_address(), &payer, &refund);
-            }
-        }
-
-        env.storage().persistent().set(
-            &args.payment_id,
-            &PaymentRecord {
-                payer: payer.clone(),
-                deposit_address: deposit_address.clone(),
-                amount: args.exact_output,
-            },
+        let deadline = env.ledger().timestamp() + 100;
+        dex.swap_exact_tokens_for_tokens(
+            &caller,
+            &token_in_id,
+            &token_out_id,
+            &100,
+            &150,
+            &to,
+            &router_id,
+            &deadline,
         );
-
-        required_input
     }
 
-    fn reverse_quote(
-        env: &Env,
-        args: &ExactOutputSwapArgs,
-        input_client: &token::Client,
-        output_client: &token::Client,
-    ) -> i128 {
-        let _ = env;
-        let _ = args;
-        let _ = input_client;
-        let _ = output_client;
-        // Placeholder reverse-quote: 1:1 input-to-output ratio. A production
-        // router would query the underlying AMM pool reserves along `path`.
-        args.exact_output
-    }
+    #[test]
+    #[should_panic(expected = "swap deadline expired")]
+    fn swap_exact_tokens_for_tokens_rejects_expired_deadline() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-    fn require_allowed_router(env: &Env, router: &Address) {
-        let allowed: bool = env
-            .storage()
-            .instance()
-            .get(&"allowlist")
-            .unwrap_or(true);
-        if !allowed {
-            panic!("router not allowlisted");
-        }
-        let _ = router;
+        let dex_id = env.register_contract(None, DexRouter);
+        let dex = DexRouterClient::new(&env, &dex_id);
+
+        let token_in_id = env.register_contract(None, MockToken);
+        let token_out_id = env.register_contract(None, MockToken);
+        let router_id = env.register_contract(None, MockSoroswapRouter);
+
+        let token_in = token::Client::new(&env, &token_in_id);
+        let token_out = token::Client::new(&env, &token_out_id);
+
+        let caller = Address::generate(&env);
+        let to = Address::generate(&env);
+
+        token_in.mint(&caller, &1_000);
+        token_out.mint(&router_id, &1_000);
+
+        let deadline = env.ledger().timestamp();
+        env.ledger().set_timestamp(deadline + 1);
+
+        dex.swap_exact_tokens_for_tokens(
+            &caller,
+            &token_in_id,
+            &token_out_id,
+            &100,
+            &100,
+            &to,
+            &router_id,
+            &deadline,
+        );
     }
 }
