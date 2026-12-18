@@ -17,6 +17,145 @@ pub fn use_link(link_amount: i128, amount_paid: i128) -> bool {
         return false;
     }
     amount_paid <= link_amount.saturating_add(PAYMENT_TOLERANCE)
+use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, String, Vec};
+
+use crate::error::Error;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentLink {
+    pub id: u64,
+    pub merchant: Address,
+    pub amount: i128,
+    pub token: Address,
+    pub memo: String,
+    pub active: bool,
+    pub uses: u32,
+    pub max_uses_per_window: Option<u32>,
+    pub window_secs: Option<u64>,
+    pub window_start: u64,
+    pub window_uses: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentLinkConfig {
+    pub amount: i128,
+    pub token: Address,
+    pub memo: String,
+    pub max_uses_per_window: Option<u32>,
+    pub window_secs: Option<u64>,
+}
+
+#[contract]
+pub struct PaymentLinkContract;
+
+#[contractimpl]
+impl PaymentLinkContract {
+    pub fn create_link(
+        env: Env,
+        merchant: Address,
+        config: PaymentLinkConfig,
+    ) -> Result<u64, Error> {
+        merchant.require_auth();
+
+        if config.amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        if let Some(max) = config.max_uses_per_window {
+            if max == 0 {
+                return Err(Error::InvalidAmount);
+            }
+            if config.window_secs.unwrap_or(0) == 0 {
+                return Err(Error::InvalidAmount);
+            }
+        }
+
+        let id = Self::next_id(&env);
+        let link = PaymentLink {
+            id,
+            merchant,
+            amount: config.amount,
+            token: config.token,
+            memo: config.memo,
+            active: true,
+            uses: 0,
+            max_uses_per_window: config.max_uses_per_window,
+            window_secs: config.window_secs,
+            window_start: 0,
+            window_uses: 0,
+        };
+
+        env.storage().persistent().set(&id, &link);
+        Ok(id)
+    }
+
+    pub fn use_link(env: Env, id: u64, payer: Address) -> Result<(), Error> {
+        payer.require_auth();
+
+        let mut link: PaymentLink = env
+            .storage()
+            .persistent()
+            .get(&id)
+            .ok_or(Error::PaymentLinkNotFound)?;
+
+        if !link.active {
+            return Err(Error::PaymentLinkInactive);
+        }
+
+        if let Some(max_uses) = link.max_uses_per_window {
+            let window_secs = link.window_secs.unwrap_or(0);
+            let now = env.ledger().timestamp();
+
+            if link.window_start == 0 || now.saturating_sub(link.window_start) >= window_secs {
+                link.window_start = now;
+                link.window_uses = 0;
+            }
+
+            if link.window_uses >= max_uses {
+                return Err(Error::RateLimitExceeded);
+            }
+
+            link.window_uses += 1;
+        }
+
+        link.uses += 1;
+        env.storage().persistent().set(&id, &link);
+        Ok(())
+    }
+
+    pub fn get_link(env: Env, id: u64) -> Result<PaymentLink, Error> {
+        env.storage()
+            .persistent()
+            .get(&id)
+            .ok_or(Error::PaymentLinkNotFound)
+    }
+
+    pub fn deactivate_link(env: Env, id: u64, merchant: Address) -> Result<(), Error> {
+        merchant.require_auth();
+
+        let mut link: PaymentLink = env
+            .storage()
+            .persistent()
+            .get(&id)
+            .ok_or(Error::PaymentLinkNotFound)?;
+
+        if link.merchant != merchant {
+            return Err(Error::Unauthorized);
+        }
+
+        link.active = false;
+        env.storage().persistent().set(&id, &link);
+        Ok(())
+    }
+
+    fn next_id(env: &Env) -> u64 {
+        let key = soroban_sdk::symbol_short!("next_id");
+        let id: u64 = env.storage().instance().get(&key).unwrap_or(0) + 1;
+        env.storage().instance().set(&key, &id);
+        id
+    }
 }
 
 #[cfg(test)]
@@ -42,5 +181,80 @@ mod tests {
     fn rejects_underpayment() {
         let link_amount = 1_000i128;
         assert!(!use_link(link_amount, link_amount - 1));
+    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::Env;
+
+    fn setup() -> (Env, PaymentLinkContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, PaymentLinkContract);
+        let client = PaymentLinkContractClient::new(&env, &contract_id);
+        let merchant = Address::generate(&env);
+        let token = Address::generate(&env);
+        (env, client, merchant, token)
+    }
+
+    #[test]
+    fn test_no_limit_unlimited() {
+        let (env, client, merchant, token) = setup();
+        let id = client.create_link(
+            &merchant,
+            &PaymentLinkConfig {
+                amount: 100,
+                token,
+                memo: String::from_str(&env, "m"),
+                max_uses_per_window: None,
+                window_secs: None,
+            },
+        );
+        for _ in 0..10 {
+            let payer = Address::generate(&env);
+            client.use_link(&id, &payer);
+        }
+        assert_eq!(client.get_link(&id).uses, 10);
+    }
+
+    #[test]
+    fn test_limit_reached_within_window() {
+        let (env, client, merchant, token) = setup();
+        env.ledger().set_timestamp(1000);
+        let id = client.create_link(
+            &merchant,
+            &PaymentLinkConfig {
+                amount: 100,
+                token,
+                memo: String::from_str(&env, "m"),
+                max_uses_per_window: Some(2),
+                window_secs: Some(60),
+            },
+        );
+        client.use_link(&id, &Address::generate(&env));
+        client.use_link(&id, &Address::generate(&env));
+        let res = client.try_use_link(&id, &Address::generate(&env));
+        assert_eq!(res, Err(Ok(Error::RateLimitExceeded)));
+    }
+
+    #[test]
+    fn test_limit_resets_after_window() {
+        let (env, client, merchant, token) = setup();
+        env.ledger().set_timestamp(1000);
+        let id = client.create_link(
+            &merchant,
+            &PaymentLinkConfig {
+                amount: 100,
+                token,
+                memo: String::from_str(&env, "m"),
+                max_uses_per_window: Some(1),
+                window_secs: Some(60),
+            },
+        );
+        client.use_link(&id, &Address::generate(&env));
+        assert_eq!(
+            client.try_use_link(&id, &Address::generate(&env)),
+            Err(Ok(Error::RateLimitExceeded))
+        );
+        env.ledger().set_timestamp(1060);
+        client.use_link(&id, &Address::generate(&env));
+        assert_eq!(client.get_link(&id).uses, 2);
     }
 }
