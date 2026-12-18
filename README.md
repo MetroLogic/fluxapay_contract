@@ -440,6 +440,8 @@ Operational scripts for deployment, SDK generation, and CI: [scripts/README.md](
 <!-- handsoff-issue-1134 -->
 - #1134: test: wire treasury_multisig_test.rs into the test build
 
+<!-- handsoff-issue-1321 -->
+- #1321: fix: test.rs defines test_create_payment_idempotency_retry_returns_same_payment twice
 <!-- handsoff-issue-1312 -->
 - #1312: [Bug Bounty][High] settle_dispute_collaboratively accepts any caller-supplied Ed25519 keys — merchant consent bypass, forced refund
 <!-- handsoff-issue-1314 -->
