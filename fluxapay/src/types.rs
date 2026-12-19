@@ -26,3 +26,18 @@ pub struct SwapAndPayArgsV2 {
 }
 
 pub const MAX_SWAP_SPLITS: u32 = 3;
+
+/// Issue #940: single read-only snapshot of a payment — its charge record,
+/// every non-cancelled refund, and the stream linked to it (if any).
+///
+/// `total_refunded` sums only `Completed` refunds; `net_amount` is
+/// `charge.amount - total_refunded`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentFullSummary {
+    pub charge: crate::PaymentCharge,
+    pub refunds: Vec<crate::Refund>,
+    pub stream: Option<crate::stream::PaymentStream>,
+    pub total_refunded: i128,
+    pub net_amount: i128,
+}
