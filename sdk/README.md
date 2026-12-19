@@ -216,6 +216,31 @@ const merchant = await client.getMerchant("G...");
 console.log("Merchant:", merchant);
 ```
 
+## Payment Status Enum
+
+Use `PaymentStatusTag` instead of raw string literals when checking payment
+status. It mirrors the on-chain `PaymentStatus` enum (`Pending`, `Confirmed`,
+`Settled`, `Expired`, `Failed`, `PartiallyPaid`, `Overpaid`, `Disputed`).
+The contract bindings' `PaymentStatus` type (`{ tag, values }`) is unchanged.
+
+```typescript
+import {
+  PaymentStatusTag,
+  isPaymentStatusTag,
+  toPaymentStatusTag,
+} from "@fluxapay/sdk";
+
+const statuses = await client.getPaymentStatuses(["pay_123"]);
+const status = toPaymentStatusTag(statuses.get("pay_123")); // works for strings and { tag } objects
+
+if (status === PaymentStatusTag.Confirmed) {
+  // fulfil the order
+}
+
+isPaymentStatusTag("Settled"); // true
+isPaymentStatusTag("settled"); // false
+```
+
 ## Refunds and Disputes (FluxapayClient)
 
 ```typescript
