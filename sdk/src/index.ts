@@ -92,6 +92,7 @@ import {
 } from "./receipt.js";
 import { FluxapayError, ERROR_CONSTRUCTOR_MAP } from "./errors.js";
 import type { ContractHealth } from "./types.js";
+import { PaymentStatusTag, toPaymentStatusTag } from "./payment-status.js";
 
 
 export {
@@ -2254,13 +2255,18 @@ export class FluxapayClient {
       transaction_hash?: Buffer | Uint8Array | string | null;
     };
 
-    const statusTag =
+    const rawStatusTag =
       typeof payment.status === "string"
         ? payment.status
         : payment.status?.tag;
-    if (statusTag && statusTag !== "Confirmed" && statusTag !== "Settled") {
+    const statusTag = toPaymentStatusTag(payment.status);
+    if (
+      rawStatusTag &&
+      statusTag !== PaymentStatusTag.Confirmed &&
+      statusTag !== PaymentStatusTag.Settled
+    ) {
       throw new Error(
-        `Payment ${paymentId} is not confirmed (status=${statusTag ?? "unknown"})`,
+        `Payment ${paymentId} is not confirmed (status=${rawStatusTag ?? "unknown"})`,
       );
     }
 
@@ -3757,6 +3763,12 @@ export class FluxapayClient {
     }));
   }
 }
+
+export {
+  PaymentStatusTag,
+  isPaymentStatusTag,
+  toPaymentStatusTag,
+} from "./payment-status.js";
 
 export {
   type Merchant,

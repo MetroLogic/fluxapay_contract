@@ -1955,3 +1955,72 @@ fn test_batch_resolve_disputes_requires_admin_or_settlement_operator() {
     let result = refund_client.try_batch_resolve_disputes(&unauthorized, &soroban_sdk::vec![&env]);
     assert_eq!(result, Err(Ok(crate::Error::Unauthorized)));
 }
+
+/// Issue #936: dispute IDs must be sequential (`dispute_1`, `dispute_2`, ...)
+/// regardless of the disputed amount, i.e. the counter persists the new id and
+/// never the disputed amount.
+#[test]
+fn test_dispute_ids_are_sequential_independent_of_amount() {
+    extern crate std;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (admin, payment_client, refund_client) = setup_contracts(&env);
+    let merchant = Address::generate(&env);
+    let oracle = Address::generate(&env);
+    payment_client.grant_role(&admin, &Symbol::new(&env, "MERCHANT"), &merchant);
+    payment_client.grant_role(&admin, &Symbol::new(&env, "ORACLE"), &oracle);
+    refund_client.set_dispute_rate_limits(&admin, &100u32, &1000u32);
+
+    let token_address = env.as_contract(&refund_client.address, || {
+        env.storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::UsdcToken)
+            .unwrap()
+    });
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+    let bond = refund_client.get_dispute_bond_amount();
+    token_admin_client.mint(&merchant, &(bond * 3));
+
+    let amounts = [500_000_000i128, 300i128, 123_456i128];
+    for (i, amount) in amounts.iter().enumerate() {
+        let customer = Address::generate(&env);
+        token_admin_client.mint(&customer, &bond);
+        let payment_id = String::from_str(&env, &std::format!("payment_seq_{}", i));
+
+        payment_client.create_payment(&create_payment_args(&env, &payment_id, &merchant, *amount));
+        payment_client.verify_payment(
+            &oracle,
+            &payment_id,
+            &BytesN::from_array(&env, &[4u8; 32]),
+            &customer,
+            amount,
+            &None::<u64>,
+        );
+        refund_client.register_payment(&payment_id, &merchant, amount, &Symbol::new(&env, "USDC"));
+
+        let dispute_id = refund_client.create_dispute(
+            &payment_id,
+            amount,
+            &String::from_str(&env, "Item not received"),
+            &String::from_str(&env, "No evidence provided"),
+            &customer,
+            &vec![&env],
+        );
+        assert_eq!(
+            dispute_id,
+            String::from_str(&env, &std::format!("dispute_{}", i + 1)),
+            "dispute #{} received a non-sequential id",
+            i + 1
+        );
+    }
+
+    let counter: u64 = env.as_contract(&refund_client.address, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisputeCounter)
+            .unwrap()
+    });
+    assert_eq!(counter, amounts.len() as u64);
+}
