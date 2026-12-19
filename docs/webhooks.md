@@ -106,6 +106,8 @@ When a payment (or refund/dispute) transitions state, FluxaPay’s off-chain ind
 
 ## Payload schema
 
+All webhooks use the versioned v1 envelope contract. The canonical envelope fields are `id`, `event_id`, `type`, `createdAt`, `livemode`, and `data`. `createdAt` is an ISO 8601 timestamp in UTC with millisecond precision and a trailing `Z`.
+
 All webhooks share a common envelope:
 
 ```json
@@ -145,6 +147,8 @@ All webhooks share a common envelope:
 | `data.currency` | string | e.g. `USDC` |
 | `data.status` | string | Current status snapshot |
 | `data.metadata` | object\|null | Merchant metadata from create |
+
+Existing consumers must continue to read `createdAt` as an ISO 8601 string. The envelope does not use the numeric Unix `created_at` spelling. Consumers that previously assumed `created_at` or a numeric timestamp should be updated to support the v1 contract; both forms remain distinguishable by field name and type, so a compatibility migration should explicitly reject or normalize the legacy interpretation rather than silently treating `createdAt` as epoch milliseconds.
 
 ### Payment expired payload (`payment.expired`)
 
@@ -460,6 +464,8 @@ Update an endpoint’s policy with `PATCH /v1/webhooks/{endpoint_id}`:
 
 Values outside these ranges are rejected with a descriptive `400` error. The delay before retry `n` is `min(initial_delay_ms * backoff_multiplier^(n-1), max_delay_ms)`.
 
+Existing endpoints are migrated to these defaults automatically by migration `016_webhook_retry_policy.sql`. The migration adds the four columns with the documented defaults, and code fallbacks also preserve the defaults for databases that have not yet run the migration.
+
 Return `200` as soon as the event is durably queued; do heavy work out-of-band.
 
 ---
@@ -508,12 +514,18 @@ The runnable examples below implement this flow; their tests are in [`docs/examp
 |--------------------------------|----------------|
 | `PAYMENT/CREATED` | `payment.created` |
 | (indexer pending state) | `payment.pending` |
-| `PAYMENT/CONFIRMED` | `payment.confirmed` |
-| `PAYMENT/EXPIRED` / failed | `payment.failed` |
+| `PAYMENT/CONFIRMED` / `PAYMENT/VERIFIED` | `payment.confirmed` |
+| `PAYMENT/EXPIRED` | `payment.expired` |
 | `PAYMENT/SETTLED` | `payment.settled` |
 | `REFUND/REQUESTED` | `refund.requested` |
-| `REFUND/PROCESSED` | `refund.processed` |
+| `REFUND/PROCESSED` / `REFUND/COMPLETED` | `refund.processed` |
 | `REFUND/REJECTED` | `refund.rejected` |
+| `DISPUTE/CREATED` | `dispute.created` |
+| `DISPUTE/REVIEWED` | `dispute.reviewed` |
+| `DISPUTE/RESOLVED` | `dispute.resolved` |
+| `DISPUTE/REJECTED` | `dispute.rejected` |
+| `DISPUTE/ESCALATED` | `dispute.escalated` |
+| `DISPUTE/BATCH_CREATED` | `dispute.batch_created` |
 | `DISPUTE/CREATED` | `dispute.created` |
 | `DISPUTE/REVIEWED` | `dispute.reviewed` |
 | `DISPUTE/RESOLVED` | `dispute.resolved` |

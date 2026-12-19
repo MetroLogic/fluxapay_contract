@@ -48,6 +48,10 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
       event_types: endpoint.eventTypes,
       enabled: endpoint.enabled,
       signing_algorithm: endpoint.signingAlgorithm ?? "hmac_sha256",
+      max_retries: endpoint.maxRetries ?? 3,
+      initial_delay_ms: endpoint.initialDelayMs ?? 1000,
+      backoff_multiplier: endpoint.backoffMultiplier ?? 2.0,
+      max_delay_ms: endpoint.maxDelayMs ?? 300000,
     };
   }
 
@@ -68,6 +72,27 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
       && value.length <= 100
       && new Set(value).size === value.length
       && value.every((item) => typeof item === "string" && isWebhookEventType(item));
+  }
+
+  function validateRetryPolicy(body: Record<string, unknown>): string | null {
+    if (body.max_retries !== undefined
+      && (!Number.isInteger(body.max_retries) || Number(body.max_retries) < 1 || Number(body.max_retries) > 20)) {
+      return "max_retries must be an integer from 1 to 20.";
+    }
+    if (body.initial_delay_ms !== undefined
+      && (!Number.isInteger(body.initial_delay_ms) || Number(body.initial_delay_ms) < 500 || Number(body.initial_delay_ms) > 60000)) {
+      return "initial_delay_ms must be an integer from 500 to 60000.";
+    }
+    if (body.backoff_multiplier !== undefined
+      && (typeof body.backoff_multiplier !== "number" || !Number.isFinite(body.backoff_multiplier)
+        || body.backoff_multiplier < 1.0 || body.backoff_multiplier > 3.0)) {
+      return "backoff_multiplier must be a number from 1.0 to 3.0.";
+    }
+    if (body.max_delay_ms !== undefined
+      && (!Number.isInteger(body.max_delay_ms) || Number(body.max_delay_ms) < 1)) {
+      return "max_delay_ms must be a positive integer.";
+    }
+    return null;
   }
 
   function getMerchant(req: Request, res: Response): string | null {
@@ -93,6 +118,36 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
   app.get("/v1/webhooks/public-key", getPublicKeyHandler);
 
   // ── Merchant-scoped endpoint management ─────────────────────────────────
+  app.post(
+    "/v1/webhooks",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const merchantId = getMerchant(req, res);
+        if (!merchantId) return;
+
+        const { url, event_types: eventTypes, signing_algorithm: signingAlgorithm,
+          max_retries: maxRetries, initial_delay_ms: initialDelayMs,
+          backoff_multiplier: backoffMultiplier, max_delay_ms: maxDelayMs } = req.body ?? {};
+        if (!validateEndpointUrl(url)) {
+          return error(res, 400, "InvalidEndpointUrl", "url must be a valid HTTP or HTTPS URL.");
+        }
+        if (eventTypes !== undefined && !validateEventTypes(eventTypes)) {
+          return error(
+            res,
+            400,
+            "InvalidEventTypes",
+            `event_types must contain unique supported values: ${WEBHOOK_EVENT_TYPES.join(", ")}`,
+          );
+        }
+        if (signingAlgorithm !== undefined
+          && signingAlgorithm !== "hmac_sha256"
+          && signingAlgorithm !== "ed25519") {
+          return error(res, 400, "InvalidSigningAlgorithm", "signing_algorithm must be hmac_sha256 or ed25519.");
+        }
+        const retryPolicyError = validateRetryPolicy(req.body ?? {});
+        if (retryPolicyError) {
+          return error(res, 400, "InvalidRetryPolicy", retryPolicyError);
+        }
   const createEndpointHandler = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const merchantId = getMerchant(req, res);
@@ -116,6 +171,23 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
         return error(res, 400, "InvalidSigningAlgorithm", "signing_algorithm must be hmac_sha256 or ed25519.");
       }
 
+        const endpoint = await store.createEndpoint({
+          merchantId,
+          url,
+          eventTypes: eventTypes ?? [],
+          signingSecret,
+          signingAlgorithm,
+          maxRetries,
+          initialDelayMs,
+          backoffMultiplier,
+          maxDelayMs,
+        });
+        return res.status(201).json({
+          ...publicEndpoint(endpoint),
+          signing_secret: signingSecret,
+        });
+      } catch (err) {
+        return next(err);
       const signingSecret = typeof req.body?.signing_secret === "string" && req.body.signing_secret
         ? req.body.signing_secret
         : randomBytes(32).toString("base64url");
@@ -200,6 +272,10 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
         && body.signing_algorithm !== "ed25519") {
         return error(res, 400, "InvalidSigningAlgorithm", "signing_algorithm must be hmac_sha256 or ed25519.");
       }
+      const retryPolicyError = validateRetryPolicy(body);
+      if (retryPolicyError) {
+        return error(res, 400, "InvalidRetryPolicy", retryPolicyError);
+      }
 
       let signingSecret: string | undefined;
       if (body.rotate_signing_secret === true) {
@@ -217,6 +293,10 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
         enabled: body.enabled,
         signingAlgorithm: body.signing_algorithm,
         signingSecret,
+        maxRetries: body.max_retries,
+        initialDelayMs: body.initial_delay_ms,
+        backoffMultiplier: body.backoff_multiplier,
+        maxDelayMs: body.max_delay_ms,
       });
       if (!endpoint) {
         return error(res, 404, "EndpointNotFound", `No webhook endpoint ${req.params.endpointId}.`);
