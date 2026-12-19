@@ -1,3 +1,4 @@
+import { PaymentStatusTag } from './payment-status';
 import { GasEstimator } from './contracts/gas-estimator';
 
 export interface FeeEstimate {
@@ -70,14 +71,11 @@ export interface CreatePaymentResult {
   txHash: string;
 }
 
-export type PaymentStatus =
-  | 'Pending'
-  | 'Confirmed'
-  | 'Settled'
-  | 'Expired'
-  | 'Failed'
-  | 'PartiallyPaid'
-  | 'Overpaid';
+/**
+ * Payment status as returned by the indexer. Accepts either a
+ * `PaymentStatusTag` enum member or its string value (issue #902).
+ */
+export type PaymentStatus = PaymentStatusTag | `${PaymentStatusTag}`;
 
 /**
  * Payment record returned by the indexer.

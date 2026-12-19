@@ -27,16 +27,13 @@ use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, 
 // Fee schedule constants (Protocol 21 mainnet defaults)
 // ---------------------------------------------------------------------------
 
-/// Stroops per 10 000 CPU instructions.
-const FEE_PER_10K_INSTRUCTIONS: i64 = 100;
-/// Stroops per persistent ledger read entry.
-const FEE_PER_LEDGER_READ: i64 = 6_250;
-/// Stroops per persistent ledger write entry.
-const FEE_PER_LEDGER_WRITE: i64 = 10_000;
-/// Stroops per emitted contract event.
-const FEE_PER_EVENT: i64 = 250;
-/// Placeholder balance while the estimator's token balance lookup is not wired.
-const TOKEN_BALANCE_UNAVAILABLE: i128 = 0;
+// Values live in `constants.rs` (Issue #901); aliased here for readability.
+use crate::constants::{
+    GAS_FEE_PER_10K_INSTRUCTIONS as FEE_PER_10K_INSTRUCTIONS, GAS_FEE_PER_EVENT as FEE_PER_EVENT,
+    GAS_FEE_PER_LEDGER_READ as FEE_PER_LEDGER_READ,
+    GAS_FEE_PER_LEDGER_WRITE as FEE_PER_LEDGER_WRITE,
+    GAS_TOKEN_BALANCE_UNAVAILABLE as TOKEN_BALANCE_UNAVAILABLE,
+};
 
 // ---------------------------------------------------------------------------
 // Per-operation resource profiles (upper-bound estimates)
@@ -459,7 +456,7 @@ mod tests {
         let c = client(&env);
 
         let all = c.estimate_all();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), crate::constants::GAS_ESTIMATOR_OPERATION_COUNT);
     }
 
     #[test]
