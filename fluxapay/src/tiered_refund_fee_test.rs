@@ -188,3 +188,26 @@ fn test_admin_refund_fee_override_precedence_and_treasury_accrual() {
     assert_eq!(fee, 200i128); // 2% admin override takes precedence over default
     assert_eq!(refund_client.get_treasury_balance(), before + 200i128);
 }
+
+// Issue #937: process_refund credits the exact fee to the treasury in the same
+// invocation that pays the net amount to the requester.
+#[test]
+fn test_process_refund_credits_fee_to_treasury_atomically() {
+    let env = Env::default();
+    let (admin, operator, payer, _rm_id, refund_client, registry_client, usdc_token) = setup(&env);
+    let merchant = Address::generate(&env);
+    register_merchant_with_tier(&env, &admin, &registry_client, &merchant, KycTier::Basic);
+
+    let amount = 100_000i128;
+    let expected_fee = crate::refund_manager::compute_refund_fee(amount, REFUND_FEE_BPS_BASIC);
+    let token = token::Client::new(&env, &usdc_token);
+    let payer_before = token.balance(&payer);
+
+    let fee = process_refund_and_get_fee(
+        &env, &operator, &payer, &refund_client, &merchant, "atomic_fee", amount,
+    );
+
+    assert!(expected_fee > 0);
+    assert_eq!(fee, expected_fee);
+    assert_eq!(token.balance(&payer) - payer_before, amount - expected_fee);
+}

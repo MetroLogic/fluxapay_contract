@@ -147,6 +147,12 @@ impl FXOracle {
         // replace the admin and take over rate publishing.
         if AccessControl::get_admin(&env).is_some() {
             return Err(FXOracleError::AlreadyInitialized);
+    ) {
+        // Issue #935: initialization is one-time and must be signed by the
+        // admin being installed. Re-initialization would otherwise let any
+        // account overwrite the admin, reset multisig, and wipe the allowlist.
+        if AccessControl::get_admin(&env).is_some() {
+            panic!("FXOracle already initialized");
         }
         admin.require_auth();
         AccessControl::initialize(&env, admin);

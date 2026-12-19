@@ -4112,6 +4112,13 @@ impl PaymentProcessor {
             .set(&volume_key, &current.saturating_add(amount));
         Self::bump_ttl(env, &volume_key, LONG_LIVE_TTL);
 
+        // Issue #941: Track last activity so the ranking score can decay lazily.
+        let activity_key = DataKey::MerchantLastActivity(merchant_id.clone());
+        env.storage()
+            .persistent()
+            .set(&activity_key, &env.ledger().timestamp());
+        Self::bump_ttl(env, &activity_key, LONG_LIVE_TTL);
+
         let list_key = DataKey::TrackedMerchants;
         let mut merchants: Vec<Address> = env
             .storage()
@@ -4125,7 +4132,85 @@ impl PaymentProcessor {
         }
     }
 
+    /// Issue #941: Admin-only: set the merchant score decay rate in basis points
+    /// retained per day of inactivity (1..=10_000; 10_000 disables decay).
+    pub fn set_score_decay_rate(env: Env, admin: Address, bps_per_day: u32) -> Result<(), Error> {
+        admin.require_auth();
+        if !AccessControl::has_role(&env, &role_admin(&env), &admin) {
+            return Err(Error::Unauthorized);
+        }
+        if bps_per_day == 0 || bps_per_day > 10_000 {
+            return Err(Error::InvalidAmount);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ScoreDecayBpsPerDay, &bps_per_day);
+        Ok(())
+    }
+
+    /// Issue #941: Current score decay rate (bps retained per day).
+    pub fn get_score_decay_rate(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ScoreDecayBpsPerDay)
+            .unwrap_or(SCORE_DECAY_BPS_PER_DAY)
+    }
+
+    /// Issue #941: Merchant ranking score — cumulative gross volume decayed by
+    /// `rate^days` since the merchant's last recorded payment. Applied lazily on
+    /// read; nothing is written.
+    pub fn get_merchant_score(env: Env, merchant_id: Address) -> i128 {
+        let volume: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MerchantGrossVolume(merchant_id.clone()))
+            .unwrap_or(0i128);
+        let rate = Self::get_score_decay_rate(env.clone());
+        Self::decayed_score(&env, &merchant_id, volume, rate)
+    }
+
+    fn merchant_last_activity(env: &Env, merchant_id: &Address) -> Option<u64> {
+        if let Some(ts) = env
+            .storage()
+            .persistent()
+            .get::<_, u64>(&DataKey::MerchantLastActivity(merchant_id.clone()))
+        {
+            return Some(ts);
+        }
+        // Backwards compatibility: merchants recorded before #941 fall back to
+        // their MerchantRegistry registration time, when a registry is wired.
+        let reg_addr: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MerchantRegistryAddress)?;
+        let reg = crate::merchant_registry::MerchantRegistryClient::new(env, &reg_addr);
+        match reg.try_get_merchant(merchant_id) {
+            Ok(Ok(m)) => Some(m.created_at),
+            _ => None,
+        }
+    }
+
+    fn decayed_score(env: &Env, merchant_id: &Address, volume: i128, rate_bps: u32) -> i128 {
+        if volume <= 0 || rate_bps >= 10_000 {
+            return volume;
+        }
+        let last = match Self::merchant_last_activity(env, merchant_id) {
+            Some(ts) => ts,
+            None => return volume,
+        };
+        let days = (env.ledger().timestamp().saturating_sub(last) / SCORE_DECAY_PERIOD_SECS)
+            .min(SCORE_DECAY_MAX_DAYS);
+        let mut score = volume;
+        let mut d = 0u64;
+        while d < days && score > 0 {
+            score = score.saturating_mul(rate_bps as i128) / 10_000;
+            d += 1;
+        }
+        score
+    }
+
     /// Issue #628: Rank merchants by cumulative gross payment volume (descending).
+    /// Issue #941: ordering uses the decayed score (`get_merchant_score`).
     ///
     /// Reads only the per-merchant `MerchantGrossVolume` / `MerchantPaymentCount`
     /// indexes plus the `TrackedMerchants` list — it never iterates payment
@@ -4151,7 +4236,9 @@ impl PaymentProcessor {
             .get(&DataKey::TrackedMerchants)
             .unwrap_or_else(|| vec![&env]);
 
+        let decay_rate = Self::get_score_decay_rate(env.clone());
         let mut rankings: Vec<MerchantRanking> = vec![&env];
+        let mut scores: Vec<i128> = vec![&env];
         for merchant_id in merchants.iter() {
             let total_volume: i128 = env
                 .storage()
@@ -4163,6 +4250,7 @@ impl PaymentProcessor {
                 .persistent()
                 .get(&DataKey::MerchantPaymentCount(merchant_id.clone()))
                 .unwrap_or(0u64);
+            scores.push_back(Self::decayed_score(&env, &merchant_id, total_volume, decay_rate));
             rankings.push_back(MerchantRanking {
                 merchant_id,
                 total_volume,
@@ -4170,15 +4258,19 @@ impl PaymentProcessor {
             });
         }
 
-        // Selection sort by total_volume descending (mirrors get_top_customers).
+        // Selection sort by decayed score descending (mirrors get_top_customers).
         let mut i = 0;
         while i < rankings.len() {
             let mut j = i + 1;
             while j < rankings.len() {
-                if let (Some(a), Some(b)) = (rankings.get(i), rankings.get(j)) {
-                    if b.total_volume > a.total_volume {
+                if let (Some(a), Some(b), Some(sa), Some(sb)) =
+                    (rankings.get(i), rankings.get(j), scores.get(i), scores.get(j))
+                {
+                    if sb > sa {
                         rankings.set(i, b.clone());
                         rankings.set(j, a.clone());
+                        scores.set(i, sb);
+                        scores.set(j, sa);
                     }
                 }
                 j += 1;
@@ -8648,6 +8740,7 @@ impl PaymentProcessor {
             .get(&DataKey::TrackedMerchants)
             .unwrap_or_else(|| vec![&env]);
 
+        let decay_rate = Self::get_score_decay_rate(env.clone());
         let mut entries: Vec<MerchantRankEntry> = vec![&env];
 
         for merchant_id in tracked.iter() {
@@ -8680,9 +8773,10 @@ impl PaymentProcessor {
                 KycTier::Unverified
             };
 
+            let score = Self::decayed_score(&env, &merchant_id, volume, decay_rate);
             entries.push_back(MerchantRankEntry {
                 merchant_id,
-                score: volume,
+                score,
                 kyc_tier,
                 confirmed_payment_count: payment_count,
                 cumulative_volume: volume,

@@ -272,6 +272,85 @@ source of truth.
 
 ## Payment Lifecycle
 
+### State Diagram (Issue #942)
+
+The diagram below covers every variant of `PaymentStatus` (`fluxapay/src/lib.rs`)
+and the transitions the contract performs (validated by
+`payment_state_machine::is_valid_transition`, except `complete_partial_payment`,
+which resets a `PartiallyPaid` payment to `Pending` directly).
+Edge labels are the contract entry points that drive each transition. The
+state machine additionally permits `PartiallyPaid → {Overpaid, Expired, Failed}`
+for future top-up flows, but no entry point currently performs them.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: create_payment
+    Pending --> Confirmed: verify_payment (received == amount)
+    Pending --> PartiallyPaid: verify_payment (received < amount, partial allowed)
+    Pending --> Overpaid: verify_payment (received > amount)
+    Pending --> Failed: verify_payment (underpaid, partial not allowed)
+    Pending --> Expired: expire_payment / cancel_payment
+    PartiallyPaid --> Confirmed: accept_partial_payment
+    PartiallyPaid --> Pending: complete_partial_payment (reopen for top-up)
+    Confirmed --> Settled: settle_payment
+    Confirmed --> Disputed: create_dispute
+    Disputed --> Settled: dispute resolved (settle_payment)
+    Overpaid --> [*]
+    Settled --> [*]
+    Expired --> [*]
+    Failed --> [*]
+```
+
+**Terminal states.** `Settled`, `Expired` and `Failed` accept no further
+transitions. `Overpaid` is terminal in the state machine; the surplus is
+handled by an automatic refund rather than a status change. `Expired` and
+`Failed` payments can be retried with `retry_payment`, which creates a *new*
+`Pending` payment instead of reviving the original.
+
+**Error transitions.** Any transition not drawn above (e.g. `Expired → Confirmed`,
+`Pending → Settled`, `Settled → Disputed`) is rejected with
+`Error::InvalidStatusTransition`. `verify_payment` is idempotent on an already
+`Confirmed` payment and returns `PaymentAlreadyProcessed` for any other
+non-`Pending` status; `settle_payment` requires `Confirmed`.
+
+**Refunds and disputes.** Refunds (`RefundStatus`) and disputes
+(`DisputeStatus`) are tracked as separate records in `RefundManager`; they do
+not introduce extra `PaymentStatus` variants.
+
+### Subscription Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: subscribe
+    Active --> Active: charge_subscription (success)
+    Active --> PastDue: charge_subscription (payment failed)
+    PastDue --> Active: charge_subscription (retry succeeds)
+    PastDue --> CancelledDueToPaymentFailure: charge_subscription (retries exhausted)
+    Active --> Completed: charge_subscription (final cycle)
+    Active --> Paused: pause_subscription
+    Paused --> Active: resume_subscription
+    Active --> Cancelled: cancel_subscription / cancel_within_grace_period
+    Paused --> Cancelled: cancel_subscription
+    PastDue --> Cancelled: cancel_subscription
+    Completed --> [*]
+    Cancelled --> [*]
+    CancelledDueToPaymentFailure --> [*]
+```
+
+### Stream Payment Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: create_stream / create_multi_stream
+    Active --> Paused: pause_stream
+    Paused --> Active: resume_stream
+    Active --> Exhausted: trigger_withdrawal / withdraw_all_for_recipient / batch_withdraw_to / withdraw_multi_stream (deposit drained)
+    Active --> Cancelled: cancel_stream / cancel_multiple_streams / batch_cancel_streams
+    Paused --> Cancelled: cancel_stream
+    Exhausted --> [*]
+    Cancelled --> [*]
+```
+
 ### 1. **Creation** (Payer initiates)
    - Payer calls `PaymentProcessor::create_payment()` with merchant and amount
    - PaymentProcessor checks rate limits, validates merchant, creates Payment with status=PENDING

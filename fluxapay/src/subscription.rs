@@ -10,7 +10,7 @@ pub const MAX_GRACE_PERIOD_SECS: u64 = 259_200;
 pub const MAX_DUNNING_RETRIES: u32 = 3;
 
 /// Minimum backoff window between dunning retries (1 hour).
-pub const MIN_DUNNING_BACKOFF_SECS: u64 = 3,600;
+pub const MIN_DUNNING_BACKOFF_SECS: u64 = 3_600;
 
 const SUBSCRIPTION: Symbol = symbol_short("SUBSCRIPTION");
 const CHARGED: Symbol = symbol_short("CHARGED");
@@ -56,7 +56,7 @@ pub struct Plan {
     /// Billing interval in seconds (daily, weekly, monthly, custom).
     pub interval_secs: u64,
     /// Maximum number of billing cycles. None means unlimited.
-    pub max_cycles: Option( u32 ),
+    pub max_cycles: Option<u32>,
     /// Grace period in seconds, constrained to [0, MAX_GRACE_PERIOD_SECS].
     pub grace_period_secs: u64,
     pub active: bool,
@@ -82,7 +82,7 @@ pub struct Subscription {
     /// Billing interval in seconds copied from the plan at subscription time.
     pub interval_secs: u64,
     /// Maximum number of billing cycles copied from the plan.
-    pub max_cycles: Option< u32 >,
+    pub max_cycles: Option<u32>,
     /// Number of cycles already charged.
     pub current_cycle: u32,
     /// Number of consecutive dunning retries attempted.
@@ -128,7 +128,7 @@ impl SubscriptionContract {
         name: String,
         amount: i128,
         interval_secs: u64,
-        max_cycles: Option( u32 ),
+        max_cycles: Option<u32>,
         grace_period_secs: u64,
     ) -> Result<(), SubscriptionError> {
         merchant.require_auth();

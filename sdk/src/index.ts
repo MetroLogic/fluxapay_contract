@@ -92,6 +92,7 @@ import {
 } from "./receipt.js";
 import { FluxapayError, ERROR_CONSTRUCTOR_MAP } from "./errors.js";
 import type { ContractHealth } from "./types.js";
+import { PaymentStatusTag, toPaymentStatusTag } from "./payment-status.js";
 
 
 export {
@@ -2225,6 +2226,47 @@ export class FluxapayClient {
   }
 
   /**
+   * Issue #940: Get a unified payment snapshot in one contract read — the
+   * charge record, all non-cancelled refunds, the linked stream (if any),
+   * `total_refunded` (completed refunds only) and `net_amount`.
+   *
+   * Until the generated contract bindings are regenerated against a contract
+   * that exposes `get_payment_summary`, this falls back to composing
+   * `get_payment` + `get_payment_refunds` (with `stream: null`).
+   * @throws {FluxapayError} If the payment does not exist or the call fails.
+   */
+  async getPaymentSummary(paymentId: string) {
+    const contract = this.contract as any;
+    if (typeof contract.get_payment_summary === "function") {
+      return withMappedContractError(() =>
+        contract.get_payment_summary({ payment_id: paymentId }),
+      );
+    }
+
+    const charge: any = await this.getPayment(paymentId);
+    const refundsRaw: any = await withMappedContractError(() =>
+      this.contract.get_payment_refunds({ payment_id: paymentId }),
+    );
+    const unwrap = (v: any) =>
+      v && typeof v.unwrap === "function" ? v.unwrap() : v;
+    const chargeValue: any = unwrap(charge?.result ?? charge);
+    const allRefunds: any[] = unwrap(refundsRaw?.result ?? refundsRaw) ?? [];
+    const tag = (status: any) => status?.tag ?? status;
+    const refunds = allRefunds.filter((r) => tag(r.status) !== "Cancelled");
+    const totalRefunded = refunds
+      .filter((r) => tag(r.status) === "Completed")
+      .reduce((sum, r) => sum + BigInt(r.amount), 0n);
+
+    return {
+      charge: chargeValue,
+      refunds,
+      stream: null,
+      total_refunded: totalRefunded,
+      net_amount: BigInt(chargeValue.amount) - totalRefunded,
+    };
+  }
+
+  /**
    * Issue #816: Produce a signed, shareable payment receipt for a confirmed
    * (or settled) payment. The `proof` field is an Ed25519 signature over the
    * canonical receipt fields, verifiable offline with {@link verifyReceipt}.
@@ -2254,13 +2296,18 @@ export class FluxapayClient {
       transaction_hash?: Buffer | Uint8Array | string | null;
     };
 
-    const statusTag =
+    const rawStatusTag =
       typeof payment.status === "string"
         ? payment.status
         : payment.status?.tag;
-    if (statusTag && statusTag !== "Confirmed" && statusTag !== "Settled") {
+    const statusTag = toPaymentStatusTag(payment.status);
+    if (
+      rawStatusTag &&
+      statusTag !== PaymentStatusTag.Confirmed &&
+      statusTag !== PaymentStatusTag.Settled
+    ) {
       throw new Error(
-        `Payment ${paymentId} is not confirmed (status=${statusTag ?? "unknown"})`,
+        `Payment ${paymentId} is not confirmed (status=${rawStatusTag ?? "unknown"})`,
       );
     }
 
@@ -3757,6 +3804,12 @@ export class FluxapayClient {
     }));
   }
 }
+
+export {
+  PaymentStatusTag,
+  isPaymentStatusTag,
+  toPaymentStatusTag,
+} from "./payment-status.js";
 
 export {
   type Merchant,

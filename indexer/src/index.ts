@@ -17,6 +17,7 @@ import {
   deliverOnce,
   WebhookStore as PgWebhookStore,
   type FetchLike,
+  WEBHOOK_EVENT_TYPES_BY_TOPIC,
   type WebhookEventType,
   type WebhookStore,
 } from "./webhooks";
@@ -44,34 +45,9 @@ export interface EventSubscriberDependencies {
   webhookFetch?: FetchLike;
 }
 
-function getWebhookEventType(event: AnyEvent): WebhookEventType | null {
+export function getWebhookEventType(event: AnyEvent): WebhookEventType | null {
   const [type, subtype] = event.topic;
-  const eventTypes: Record<string, WebhookEventType> = {
-    "PAYMENT/CREATED": "payment.created",
-    "PAYMENT/PENDING": "payment.pending",
-    "PAYMENT/CONFIRMED": "payment.confirmed",
-    // The contract's actual topic for a confirmed payment is "VERIFIED" (see
-    // `fluxapay::PaymentProcessor::verify_payment`/`confirm_payment`); kept
-    // alongside "PAYMENT/CONFIRMED" above in case any emitter path uses that
-    // literal topic instead.
-    "PAYMENT/VERIFIED": "payment.confirmed",
-    "PAYMENT/SETTLED": "payment.confirmed",
-    "PAYMENT/PARTIALLY_PAID": "payment.partially_paid",
-    "PAYMENT/OVERPAID": "payment.overpaid",
-    "PAYMENT/FAILED": "payment.failed",
-    "PAYMENT/CANCELLED": "payment.cancelled",
-    "REFUND/CREATED": "refund.created",
-    "REFUND/COMPLETED": "refund.completed",
-    // Issue #1039: all 6 dispute lifecycle events, broadcast over SSE (and
-    // available to webhooks) with a schema matching `dispute.*` elsewhere.
-    "DISPUTE/CREATED": "dispute.opened",
-    "DISPUTE/REVIEWED": "dispute.responded",
-    "DISPUTE/ESCALATED": "dispute.escalated",
-    "DISPUTE/VOTE_CAST": "dispute.vote_cast",
-    "DISPUTE/RESOLVED": "dispute.resolved",
-    "DISPUTE/AUTO_RESOLVED": "dispute.auto_resolved",
-  };
-  return eventTypes[`${type}/${subtype}`] ?? null;
+  return WEBHOOK_EVENT_TYPES_BY_TOPIC[`${type}/${subtype}`] ?? null;
 }
 
 /**
@@ -225,6 +201,7 @@ export class EventSubscriber {
   private httpServer: HttpServer | null = null;
   private shuttingDown = false;
   private activeTasks = new Set<Promise<void>>();
+  private activePoll: Promise<void> | null = null;
   private readonly shutdownPath: () => Promise<void>;
   private readonly signalHandler = () => {
     void this.shutdown().catch((error) => {
@@ -329,6 +306,20 @@ export class EventSubscriber {
   }
 
   async pollEvents(): Promise<void> {
+    if (this.activePoll) return this.activePoll;
+
+    const poll = this.runPollCycle();
+    this.activePoll = poll;
+    try {
+      await poll;
+    } finally {
+      if (this.activePoll === poll) {
+        this.activePoll = null;
+      }
+    }
+  }
+
+  private async runPollCycle(): Promise<void> {
     try {
       const request: Parameters<rpc.Server["getEvents"]>[0] = {
         filters: [
