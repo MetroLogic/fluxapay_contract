@@ -154,6 +154,21 @@ export const createPaymentSchema = z.object({
 });
 
 /**
+ * POST /payments  — create a payment by proxying to PaymentProcessor contract.
+ * Issue #1379.
+ */
+export const createContractPaymentSchema = z.object({
+  merchantId: z.string().min(1, "merchantId is required").max(128),
+  amount: z
+    .number({ invalid_type_error: "amount must be a number" })
+    .int("amount must be an integer")
+    .positive("amount must be positive"),
+  currency: z.string().min(1, "currency is required").max(12),
+  paymentId: z.string().min(1, "paymentId is required").max(128),
+  metadata: z.record(z.string()).optional(),
+});
+
+/**
  * POST /v1/payments/:id/verify  — cross-check a customer deposit
  */
 export const verifyPaymentSchema = z.object({
@@ -252,3 +267,4 @@ export type CreateInvoiceBody = z.infer<typeof createInvoiceSchema>;
 export type CreateWebhookEndpointBody = z.infer<typeof createWebhookEndpointSchema>;
 export type CreateSettlementBody = z.infer<typeof createSettlementSchema>;
 export type CreatePayoutChannelBody = z.infer<typeof createPayoutChannelSchema>;
+export type CreateContractPaymentBody = z.infer<typeof createContractPaymentSchema>;

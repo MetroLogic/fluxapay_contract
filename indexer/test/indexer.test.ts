@@ -259,6 +259,14 @@ function createMockDatabase() {
       return state.refunds.get(refundId) || null;
     },
 
+    async getContractMetrics(contractIds?: string[]) {
+      let rows = Array.from(state.contractMetrics.values());
+      if (contractIds && contractIds.length > 0) {
+        rows = rows.filter((r) => contractIds.includes(r.contract_id));
+      }
+      return rows.sort((a, b) => a.contract_id.localeCompare(b.contract_id) || a.event_type.localeCompare(b.event_type));
+    },
+
     async getEventsFiltered(type?: string, fromLedger?: number, toLedger?: number) {
       return state.contractEvents.filter((e) => {
         if (type) {
@@ -269,6 +277,22 @@ function createMockDatabase() {
         if (toLedger !== undefined && e.ledger > toLedger) return false;
         return true;
       });
+    },
+
+    async getEventsForSSE(options: { eventTypes?: string[]; limit?: number } = {}) {
+      // DB-level filter: only matching event types are selected.
+      let rows = [...state.contractEvents];
+      if (options.eventTypes && options.eventTypes.length > 0) {
+        rows = rows.filter((e) => options.eventTypes!.includes(e.event_type));
+      }
+      return rows.slice(0, options.limit ?? 100).map((e) => ({
+        event_id: e.event_id,
+        event_type: e.event_type,
+        ledger: e.ledger,
+        data: e.data,
+        contract_id: e.contract_id ?? null,
+        timestamp: new Date(e.timestamp || 0),
+      }));
     },
 
     async storeEvent(event: any) {
@@ -2055,5 +2079,127 @@ describe("ISSUE #1039 — SSE broadcast for dispute status changes", () => {
     } finally {
       spy.restore();
     }
+  });
+});
+
+describe("SSE /v1/events/stream filtering", () => {
+  it("returns filtered and unfiltered SSE responses from DB query level", async () => {
+    const mockDb = createMockDatabase();
+    mockDb.state.contractEvents.push(
+      { event_id: "e1", event_type: "PAYMENT/CONFIRMED", ledger: 1, data: { payment_id: "p1" }, contract_id: "c1", timestamp: 1 },
+      { event_id: "e2", event_type: "REFUND/PROCESSED", ledger: 2, data: { refund_id: "r1" }, contract_id: "c1", timestamp: 2 },
+    );
+    const app = createServer(mockDb, undefined, onboardingAuthConfig);
+    const server = app.listen(0);
+    const address = server.address() as any;
+    const token = createSEP10Token("m1");
+
+    const fetchSSE = async (url: string) => {
+      const controller = new AbortController();
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
+      const reader = res.body!.getReader();
+      let text = "";
+      const started = Date.now();
+      while (Date.now() - started < 1000) {
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => setTimeout(() => resolve({ done: true, value: undefined }), 200)),
+        ]) as any;
+        if (chunk.done) break;
+        if (chunk.value) text += Buffer.from(chunk.value).toString("utf8");
+        if (text.includes("\n\n")) break;
+      }
+      try { controller.abort(); } catch {}
+      return text;
+    };
+
+    try {
+      const filtered = await fetchSSE(`http://127.0.0.1:${address.port}/v1/events/stream?merchant_id=m1&event_types=PAYMENT/CONFIRMED`);
+      assert.ok(filtered.includes("event: PAYMENT/CONFIRMED"));
+      assert.ok(filtered.includes("\"payment_id\":\"p1\""));
+      assert.ok(!filtered.includes("REFUND/PROCESSED"));
+
+      const unfiltered = await fetchSSE(`http://127.0.0.1:${address.port}/v1/events/stream?merchant_id=m1`);
+      assert.ok(unfiltered.includes("PAYMENT/CONFIRMED"));
+      assert.ok(unfiltered.includes("REFUND/PROCESSED"));
+    } finally {
+      server.close();
+      sseManager.clearAll();
+    }
+  });
+});
+
+describe("Contract metrics (#1366)", () => {
+  it("increments counts per contract and event type", async () => {
+    const mockDb = createMockDatabase() as any;
+    const event = (id: string) => ({
+      id,
+      timestamp: 1000,
+      ledger: 1,
+      txHash: "tx",
+      contractId: "C1",
+      topic: ["PAYMENT", "CONFIRMED"],
+      value: { payment_id: "p1" },
+    });
+    await mockDb.storeEvent(event("e1"));
+    await mockDb.storeEvent(event("e2"));
+    await mockDb.storeEvent(event("e3"));
+
+    const metrics = await mockDb.getContractMetrics();
+    assert.strictEqual(metrics.length, 1);
+    assert.strictEqual(metrics[0].contract_id, "C1");
+    assert.strictEqual(metrics[0].event_type, "PAYMENT/CONFIRMED");
+    assert.strictEqual(metrics[0].count, 3);
+  });
+});
+
+describe("processBatch concurrency (#1367)", () => {
+  it("processes 100 events and isolates one failure", async () => {
+    const mockDb = createMockDatabase() as any;
+    const origStore = mockDb.storeEvent.bind(mockDb);
+    mockDb.storeEvent = async (ev: any) => {
+      if (ev.id === "evt-fail") throw new Error("boom");
+      return origStore(ev);
+    };
+
+    const sub = new EventSubscriber(
+      {
+        rpcUrl: "http://localhost:8000/soroban/rpc",
+        contractIds: ["C1"],
+        dbConnectionString: "postgres://postgres:password@localhost:5432/fluxapay",
+        pollInterval: 5000,
+        startLedger: 1,
+        dlqRetryIntervalMs: 60000,
+        dlqMinAgeSeconds: 60,
+        apiPort: 3001,
+        batchConcurrency: 10,
+      },
+      mockDb,
+      { eventSource: { getEvents: async () => ({ events: [] } as any) } as any },
+    );
+
+    (sub as any).parseEvent = (event: any) => ({
+      id: event.id,
+      timestamp: 1000,
+      ledger: 1,
+      txHash: "tx1",
+      contractId: "C1",
+      topic: ["PAYMENT", "CONFIRMED"],
+      value: { payment_id: event.id },
+    });
+    (sub as any).tryParseAnchorWithdraw = () => null;
+    (sub as any).dispatchLiveSSE = async () => {};
+
+    const events = Array.from({ length: 100 }, (_, i) => ({
+      ledger: 1,
+      txHash: "tx1",
+      id: i === 42 ? "evt-fail" : `evt-${i}`,
+      contractId: "C1",
+    }));
+
+    const result = await sub.processBatch(events as any);
+    assert.strictEqual(result.processed, 100);
+    assert.strictEqual(result.errors, 1);
+    assert.strictEqual(result.stored, 99);
   });
 });

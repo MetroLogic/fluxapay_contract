@@ -26,6 +26,7 @@ import { AnyEvent } from "./types";
 import * as schema from "./schema";
 import {
   contractEvents,
+  contractMetrics,
   payments,
   refunds,
   disputes,
@@ -132,11 +133,12 @@ export class Database implements SettlementStore {
     return this.db.transaction(async (tx) => {
       const [eventType, eventSubtype] = event.topic;
       const table = this.getTableName(eventType, eventSubtype);
+      const fullEventType = eventSubtype ? `${eventType}/${eventSubtype}` : eventType;
       const inserted = await tx
         .insert(contractEvents)
         .values({
           eventId: event.id,
-          eventType,
+          eventType: fullEventType,
           ledger: event.ledger,
           txHash: event.txHash,
           timestamp: new Date(event.timestamp * 1000),
@@ -150,6 +152,22 @@ export class Database implements SettlementStore {
         console.log(`Event ${event.id} already processed, skipping...`);
         return false;
       }
+
+      await tx
+        .insert(contractMetrics)
+        .values({
+          contractId: event.contractId || "unknown",
+          eventType: fullEventType,
+          count: 1n,
+          lastSeenAt: new Date(event.timestamp * 1000),
+        })
+        .onConflictDoUpdate({
+          target: [contractMetrics.contractId, contractMetrics.eventType],
+          set: {
+            count: sql`${contractMetrics.count} + 1`,
+            lastSeenAt: new Date(event.timestamp * 1000),
+          },
+        });
 
       await this.storeTypedEventDrizzle(table, event, tx);
 
@@ -1303,7 +1321,8 @@ export class Database implements SettlementStore {
     type?: string,
     fromLedger?: number,
     toLedger?: number,
-  ): Promise<unknown[]> {
+    options?: { limit?: number; cursorId?: number },
+  ): Promise<{ events: unknown[]; next_cursor: string | null }> {
     const conditions = [];
     if (type) {
       conditions.push(
@@ -1319,8 +1338,12 @@ export class Database implements SettlementStore {
     if (toLedger !== undefined && !isNaN(toLedger)) {
       conditions.push(lte(contractEvents.ledger, toLedger));
     }
+    if (options?.cursorId !== undefined && Number.isFinite(options.cursorId)) {
+      conditions.push(sql`${contractEvents.id} < ${options.cursorId}`);
+    }
 
-    return this.db
+    const limit = Math.min(Math.max(options?.limit ?? 50, 1), 200);
+    const rows = await this.db
       .select({
         id: contractEvents.id,
         event_id: contractEvents.eventId,
@@ -1335,7 +1358,45 @@ export class Database implements SettlementStore {
       .from(contractEvents)
       .where(conditions.length ? and(...conditions) : undefined)
       .orderBy(desc(contractEvents.ledger), desc(contractEvents.id))
-      .limit(100);
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const events = hasMore ? rows.slice(0, limit) : rows;
+    const last = events[events.length - 1] as any;
+    const next_cursor = hasMore && last?.id !== undefined && last?.id !== null ? String(last.id) : null;
+    return { events, next_cursor };
+  }
+
+  async getEventsForSSE(options: {
+    eventTypes?: string[];
+    limit?: number;
+  } = {}): Promise<Array<{
+    event_id: string;
+    event_type: string;
+    ledger: number;
+    data: unknown;
+    contract_id: string | null;
+    timestamp: Date;
+  }>> {
+    const conditions = [];
+    if (options.eventTypes && options.eventTypes.length > 0) {
+      // Filter at the database query level (not after loading all events).
+      conditions.push(inArray(contractEvents.eventType, options.eventTypes));
+    }
+
+    return this.db
+      .select({
+        event_id: contractEvents.eventId,
+        event_type: contractEvents.eventType,
+        ledger: contractEvents.ledger,
+        data: contractEvents.data,
+        contract_id: contractEvents.contractId,
+        timestamp: contractEvents.timestamp,
+      })
+      .from(contractEvents)
+      .where(conditions.length ? and(...conditions) : undefined)
+      .orderBy(desc(contractEvents.ledger), desc(contractEvents.id))
+      .limit(options.limit ?? 100);
   }
 
   async checkHealth(): Promise<{ healthy: boolean; database: string; details?: string }> {
@@ -1351,6 +1412,16 @@ export class Database implements SettlementStore {
     }
   }
 
+  async getMaxIndexedLedger(): Promise<number | null> {
+    const rows = await this.db
+      .select({ maxLedger: sql<number | null>`MAX(${contractEvents.ledger})` })
+      .from(contractEvents);
+    const value = (rows[0] as any)?.maxLedger;
+    if (value === null || value === undefined) return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
   async getAdminStats(): Promise<Record<string, number>> {
     const rows = await this.db
       .select({
@@ -1360,6 +1431,34 @@ export class Database implements SettlementStore {
       .from(contractEvents)
       .groupBy(contractEvents.eventType);
     return Object.fromEntries(rows.map((r) => [r.event_type, Number(r.count)]));
+  }
+
+  async getContractMetrics(contractIds?: string[]): Promise<Array<{
+    contract_id: string;
+    event_type: string;
+    count: number;
+    last_seen_at: Date;
+  }>> {
+    const conditions = [];
+    if (contractIds && contractIds.length > 0) {
+      conditions.push(inArray(contractMetrics.contractId, contractIds));
+    }
+    const rows = await this.db
+      .select({
+        contract_id: contractMetrics.contractId,
+        event_type: contractMetrics.eventType,
+        count: contractMetrics.count,
+        last_seen_at: contractMetrics.lastSeenAt,
+      })
+      .from(contractMetrics)
+      .where(conditions.length ? and(...conditions) : undefined)
+      .orderBy(asc(contractMetrics.contractId), asc(contractMetrics.eventType));
+    return rows.map((r) => ({
+      contract_id: r.contract_id,
+      event_type: r.event_type,
+      count: Number(r.count),
+      last_seen_at: r.last_seen_at,
+    }));
   }
 
   // ── Dead-Letter Queue Operations (Issue #617) ──────────────────────────
@@ -1420,6 +1519,44 @@ export class Database implements SettlementStore {
     await this.db
       .delete(deadLetterEvents)
       .where(eq(deadLetterEvents.eventId, eventId));
+  }
+
+  /**
+   * DLQ status breakdown grouped by event type (Issue #1365).
+   */
+  async getDlqStatus(): Promise<{
+    total: number;
+    byType: Record<string, { count: number; lastError: string; lastFailedAt: string }>;
+  }> {
+    const result = await this.db.execute(sql`
+      SELECT
+        COALESCE(raw_data->>'type', raw_data->>'event_type', 'unknown') AS event_type,
+        COUNT(*)::int AS count,
+        (ARRAY_AGG(error ORDER BY created_at DESC))[1] AS last_error,
+        MAX(created_at) AS last_failed_at
+      FROM dead_letter_events
+      GROUP BY 1
+      ORDER BY 1
+    `);
+    const rows = ((result as any).rows ?? (result as unknown as any[])) as Array<{
+      event_type: string;
+      count: number;
+      last_error: string | null;
+      last_failed_at: Date | string | null;
+    }>;
+
+    const byType: Record<string, { count: number; lastError: string; lastFailedAt: string }> = {};
+    let total = 0;
+    for (const row of rows) {
+      const count = Number(row.count ?? 0);
+      total += count;
+      byType[String(row.event_type)] = {
+        count,
+        lastError: String(row.last_error ?? ""),
+        lastFailedAt: row.last_failed_at ? new Date(row.last_failed_at).toISOString() : "",
+      };
+    }
+    return { total, byType };
   }
 
   /**

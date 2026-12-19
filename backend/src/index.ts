@@ -6,6 +6,7 @@ import { createAnalyticsRouter } from "./routes/analytics";
 import { createSettlementRouter } from "./routes/settlements";
 import { createInvoicesRouter } from "./routes/invoices";
 import { createPayoutChannelsRouter } from "./routes/payoutChannels";
+import { createPaymentsContractRouter } from "./routes/paymentsContract";
 import { requireJsonContentType } from "./middleware/requireJsonContentType";
 import { requestLogger } from "./middleware/requestLogger";
 import {
@@ -501,6 +502,12 @@ app.use(
     encryptionKey: process.env.PAYOUT_ENCRYPTION_KEY || JWT_SECRET,
   }),
 );
+
+// ---------------------------------------------------------------------------
+// Routes: contract payment creation (Issue #1379)
+// ---------------------------------------------------------------------------
+
+app.use(createPaymentsContractRouter());
 
 // ---------------------------------------------------------------------------
 // Routes: transaction CSV export (Issue #964)

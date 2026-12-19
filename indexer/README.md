@@ -6,6 +6,7 @@ This directory contains the FluxaPay Soroban Event Indexer service that syncs ev
 
 - **Multi-Contract Event Indexing (#618)**: Subscribes simultaneously to events across all 5 FluxaPay contracts (`PaymentProcessor`, `RefundManager`, `MerchantRegistry`, `FXOracle`, `PaymentLinkManager`).
 - **REST API Server (#616)**: HTTP API for querying payments, disputes, refunds, events, settlements, liveness, and dependency readiness.
+- **Health Endpoint (#1361)**: `GET /health` reports DB connectivity and ledger lag for liveness/load-balancer checks.
 - **SEP-24 Settlement Handoff**: Persists anchor interactive withdrawal sessions and resumes authoritative status polling after merchant return from the anchor UI.
 - **Merchant Onboarding Checklist (#1074)**: SEP-10-authenticated checklist endpoint derived from indexed merchant registration and verification data.
 - **Reconciliation Report Export (#1081)**: Merchant-scoped date-range reports with settlement, refund, dispute adjustment, fiat conversion, and CSV output.
@@ -97,5 +98,22 @@ parity. If routes are added in another registrar file, include it in
 `npm ci` from this directory, validate the route/method parity with
 `npm run check:openapi-routes`. From the repository root, run
 `bash docs/openapi-check.sh` to check parity and lint the OpenAPI document.
+
+## Health Check (`GET /health`)
+
+Unauthenticated liveness/readiness signal for load balancers.
+
+```bash
+curl http://localhost:3001/health
+```
+
+Returns `200` with:
+
+```json
+{ "status": "ok", "db": "connected", "ledger_lag": 12 }
+```
+
+Returns `503` when the database is unreachable or `ledger_lag` exceeds
+`HEALTH_MAX_LEDGER_LAG` (default: `100`).
 
 See [`README_SERVICE.md`](./README_SERVICE.md) for full configuration, API endpoint documentation, DLQ operations, and multi-contract routing details.

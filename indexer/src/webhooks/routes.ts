@@ -148,13 +148,28 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
         if (retryPolicyError) {
           return error(res, 400, "InvalidRetryPolicy", retryPolicyError);
         }
+  const createEndpointHandler = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const merchantId = getMerchant(req, res);
+      if (!merchantId) return;
 
-        const signingSecret = typeof req.body?.signing_secret === "string" && req.body.signing_secret
-          ? req.body.signing_secret
-          : randomBytes(32).toString("base64url");
-        if (signingSecret.length < 16) {
-          return error(res, 400, "InvalidSigningSecret", "signing_secret must be at least 16 characters.");
-        }
+      const { url, event_types: eventTypes, signing_algorithm: signingAlgorithm } = req.body ?? {};
+      if (!validateEndpointUrl(url)) {
+        return error(res, 400, "InvalidEndpointUrl", "url must be a valid HTTP or HTTPS URL.");
+      }
+      if (eventTypes !== undefined && !validateEventTypes(eventTypes)) {
+        return error(
+          res,
+          400,
+          "InvalidEventTypes",
+          `event_types must contain unique supported values: ${WEBHOOK_EVENT_TYPES.join(", ")}`,
+        );
+      }
+      if (signingAlgorithm !== undefined
+        && signingAlgorithm !== "hmac_sha256"
+        && signingAlgorithm !== "ed25519") {
+        return error(res, 400, "InvalidSigningAlgorithm", "signing_algorithm must be hmac_sha256 or ed25519.");
+      }
 
         const endpoint = await store.createEndpoint({
           merchantId,
@@ -173,9 +188,31 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
         });
       } catch (err) {
         return next(err);
+      const signingSecret = typeof req.body?.signing_secret === "string" && req.body.signing_secret
+        ? req.body.signing_secret
+        : randomBytes(32).toString("base64url");
+      if (signingSecret.length < 16) {
+        return error(res, 400, "InvalidSigningSecret", "signing_secret must be at least 16 characters.");
       }
-    },
-  );
+
+      const endpoint = await store.createEndpoint({
+        merchantId,
+        url,
+        eventTypes: eventTypes ?? [],
+        signingSecret,
+        signingAlgorithm,
+      });
+      return res.status(201).json({
+        ...publicEndpoint(endpoint),
+        signing_secret: signingSecret,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  };
+
+  app.post("/v1/webhooks", createEndpointHandler);
+  app.post("/v1/webhooks/endpoints", createEndpointHandler);
 
   app.get(
     "/v1/webhooks",
@@ -275,7 +312,9 @@ export function registerWebhookRoutes(app: Express, deps: WebhookRouteDeps): voi
   };
 
   app.patch("/v1/webhooks/:endpointId", updateEndpointHandler);
+  app.patch("/v1/webhooks/endpoints/:endpointId", updateEndpointHandler);
   app.put("/v1/webhooks/:endpointId", updateEndpointHandler);
+  app.put("/v1/webhooks/endpoints/:endpointId", updateEndpointHandler);
 
   const disableEndpointHandler = async (req: Request, res: Response, next: NextFunction) => {
     try {

@@ -526,6 +526,25 @@ paths:
       x-indexer: true
       tags: [Events]
       summary: Stream indexed events over server-sent events
+      parameters:
+        - in: query
+          name: event_types
+          schema:
+            type: string
+          required: false
+          description: Comma-separated event types to filter (for example PAYMENT/CONFIRMED,REFUND/PROCESSED). When provided, only matching event types are returned/streamed.
+        - in: query
+          name: payment_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single payment.
+        - in: query
+          name: dispute_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single dispute.
       responses:
         default:
           $ref: '#/components/responses/IndexerRouteResponse'
@@ -534,6 +553,34 @@ paths:
       x-indexer: true
       tags: [Events]
       summary: Stream indexed events over server-sent events (legacy alias)
+      parameters:
+        - in: query
+          name: event_types
+          schema:
+            type: string
+          required: false
+          description: Comma-separated event types to filter (for example PAYMENT/CONFIRMED,REFUND/PROCESSED).
+        - in: query
+          name: payment_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single payment.
+        - in: query
+          name: dispute_id
+          schema:
+            type: string
+          required: false
+          description: Filter to events for a single dispute.
+      responses:
+        default:
+          $ref: '#/components/responses/IndexerRouteResponse'
+  /v1/metrics/contracts:
+    get:
+      x-indexer: true
+      tags: [Metrics]
+      summary: Get per-contract event count metrics
+      description: Returns aggregated event counts by contract ID and event type. Requires API key authentication.
       responses:
         default:
           $ref: '#/components/responses/IndexerRouteResponse'
@@ -668,9 +715,103 @@ paths:
       x-indexer: true
       tags: [Events]
       summary: List indexed events
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+          description: Maximum number of events to return (default 50, max 200).
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: Last event ID from the previous page.
+        - name: type
+          in: query
+          schema:
+            type: string
+          description: Optional event type filter.
+        - name: from
+          in: query
+          schema:
+            type: integer
+          description: Optional start ledger (inclusive).
+        - name: to
+          in: query
+          schema:
+            type: integer
+          description: Optional end ledger (inclusive).
       responses:
-        default:
-          $ref: '#/components/responses/IndexerRouteResponse'
+        '200':
+          description: Paginated event list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, next_cursor]
+                properties:
+                  events:
+                    type: array
+                    items:
+                      type: object
+                  next_cursor:
+                    type: string
+                    nullable: true
+                    description: Cursor for the next page, or null when no more results exist.
+  /v1/events:
+    get:
+      x-indexer: true
+      tags: [Events]
+      summary: List indexed events (cursor-paginated)
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+          description: Maximum number of events to return (default 50, max 200).
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: Last event ID from the previous page.
+        - name: type
+          in: query
+          schema:
+            type: string
+          description: Optional event type filter.
+        - name: from
+          in: query
+          schema:
+            type: integer
+          description: Optional start ledger (inclusive).
+        - name: to
+          in: query
+          schema:
+            type: integer
+          description: Optional end ledger (inclusive).
+      responses:
+        '200':
+          description: Paginated event list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, next_cursor]
+                properties:
+                  events:
+                    type: array
+                    items:
+                      type: object
+                  next_cursor:
+                    type: string
+                    nullable: true
+                    description: Cursor for the next page, or null when no more results exist.
   /v1/subscriptions/{id}/invoices:
     parameters:
       - $ref: '#/components/parameters/Id'

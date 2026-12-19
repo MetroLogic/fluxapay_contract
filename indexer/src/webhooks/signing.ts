@@ -157,7 +157,8 @@ export function computeSignature(
 }
 
 /**
- * Header value in the form `sha256=...`, `ed25519=...`, or legacy `t=<unix>,v1=<hex>`.
+ * Header value in the form `t=<unix>,v1=<hex>` for HMAC-SHA256, or
+ * `ed25519=<hex>` for Ed25519.
  */
 export function buildSignatureHeader(
   secretOrKey: string,
@@ -171,7 +172,7 @@ export function buildSignatureHeader(
   }
 
   const signature = computeSignature(secretOrKey, timestampSeconds, body);
-  return `sha256=${signature}`;
+  return `t=${timestampSeconds},v1=${signature}`;
 }
 
 export interface ParsedSignature {
