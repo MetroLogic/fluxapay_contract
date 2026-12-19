@@ -14,7 +14,7 @@ export {
   type RetentionJobHandle,
 } from "./retention";
 export {
-  BACKOFF_SCHEDULE_MS, BASE_DELAY_MS, computeBackoffDelayMs, MAX_RETRY_ATTEMPTS,
+  BACKOFF_SCHEDULE_MS, BASE_DELAY_MS, computeBackoffDelayMs, computeEndpointBackoffDelayMs, MAX_RETRY_ATTEMPTS,
   startWebhookRetryDaemon, WEBHOOK_CLAIM_LEASE_MS, WEBHOOK_RETRY_INTERVAL_MS,
   type RetryJobHandle, type WebhookRetryDaemonOptions,
 } from "./retry";
@@ -49,6 +49,7 @@ export {
 export {
   isWebhookEventType,
   WEBHOOK_EVENT_TYPES,
+  WEBHOOK_EVENT_TYPES_BY_TOPIC,
   type DeliveryAttempt,
   type DeliveryLogRow,
   type WebhookEndpoint,

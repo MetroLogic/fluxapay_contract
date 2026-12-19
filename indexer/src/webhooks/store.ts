@@ -59,7 +59,11 @@ export class WebhookStore {
   async listEndpoints(merchantId: string): Promise<WebhookEndpoint[]> {
     const { rows } = await this.pool.query(
       `SELECT id, merchant_id, url, signing_secret, event_types, enabled,
-              COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm
+              COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm,
+              COALESCE(max_retries, 3) AS max_retries,
+              COALESCE(initial_delay_ms, 1000) AS initial_delay_ms,
+              COALESCE(backoff_multiplier, 2.0) AS backoff_multiplier,
+              COALESCE(max_delay_ms, 300000) AS max_delay_ms
          FROM webhook_endpoints
         WHERE merchant_id = $1
         ORDER BY created_at ASC, id ASC`,
@@ -81,16 +85,30 @@ export class WebhookStore {
     eventTypes: string[];
     signingSecret: string;
     signingAlgorithm?: "hmac_sha256" | "ed25519";
+    maxRetries?: number;
+    initialDelayMs?: number;
+    backoffMultiplier?: number;
+    maxDelayMs?: number;
   }): Promise<WebhookEndpoint> {
     const id = `wh_${randomUUID()}`;
     const algorithm = input.signingAlgorithm ?? "hmac_sha256";
+    const maxRetries = input.maxRetries ?? 3;
+    const initialDelayMs = input.initialDelayMs ?? 1000;
+    const backoffMultiplier = input.backoffMultiplier ?? 2.0;
+    const maxDelayMs = input.maxDelayMs ?? 300000;
     const { rows } = await this.pool.query(
       `INSERT INTO webhook_endpoints
-         (id, merchant_id, url, signing_secret, event_types, enabled, signing_algorithm)
-       VALUES ($1, $2, $3, $4, $5, TRUE, $6)
+         (id, merchant_id, url, signing_secret, event_types, enabled, signing_algorithm,
+          max_retries, initial_delay_ms, backoff_multiplier, max_delay_ms)
+       VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9, $10)
        RETURNING id, merchant_id, url, signing_secret, event_types, enabled,
-                 COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm`,
-      [id, input.merchantId, input.url, input.signingSecret, input.eventTypes, algorithm],
+                 COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm,
+                 COALESCE(max_retries, 3) AS max_retries,
+                 COALESCE(initial_delay_ms, 1000) AS initial_delay_ms,
+                 COALESCE(backoff_multiplier, 2.0) AS backoff_multiplier,
+                 COALESCE(max_delay_ms, 300000) AS max_delay_ms`,
+      [id, input.merchantId, input.url, input.signingSecret, input.eventTypes, algorithm,
+        maxRetries, initialDelayMs, backoffMultiplier, maxDelayMs],
     ).catch(async () => {
       const result = await this.pool.query(
         `INSERT INTO webhook_endpoints
@@ -113,6 +131,10 @@ export class WebhookStore {
       enabled?: boolean;
       signingAlgorithm?: "hmac_sha256" | "ed25519";
       signingSecret?: string;
+      maxRetries?: number;
+      initialDelayMs?: number;
+      backoffMultiplier?: number;
+      maxDelayMs?: number;
     },
   ): Promise<WebhookEndpoint | null> {
     const sets: string[] = [];
@@ -126,6 +148,10 @@ export class WebhookStore {
     if (input.eventTypes !== undefined) sets.push(`event_types = ${add(input.eventTypes)}`);
     if (input.enabled !== undefined) sets.push(`enabled = ${add(input.enabled)}`);
     if (input.signingAlgorithm !== undefined) sets.push(`signing_algorithm = ${add(input.signingAlgorithm)}`);
+    if (input.maxRetries !== undefined) sets.push(`max_retries = ${add(input.maxRetries)}`);
+    if (input.initialDelayMs !== undefined) sets.push(`initial_delay_ms = ${add(input.initialDelayMs)}`);
+    if (input.backoffMultiplier !== undefined) sets.push(`backoff_multiplier = ${add(input.backoffMultiplier)}`);
+    if (input.maxDelayMs !== undefined) sets.push(`max_delay_ms = ${add(input.maxDelayMs)}`);
     if (input.signingSecret !== undefined) {
       sets.push(`signing_secret = ${add(input.signingSecret)}`);
     }
@@ -140,7 +166,11 @@ export class WebhookStore {
           SET ${sets.join(", ")}
         WHERE id = ${idParam} AND merchant_id = ${merchantParam}
         RETURNING id, merchant_id, url, signing_secret, event_types, enabled,
-                  COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm`,
+                   COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm,
+                   COALESCE(max_retries, 3) AS max_retries,
+                   COALESCE(initial_delay_ms, 1000) AS initial_delay_ms,
+                   COALESCE(backoff_multiplier, 2.0) AS backoff_multiplier,
+                   COALESCE(max_delay_ms, 300000) AS max_delay_ms`,
       params,
     ).catch(async () => {
       const fallback: string[] = [];
@@ -185,7 +215,11 @@ export class WebhookStore {
           SET signing_secret = $1, updated_at = NOW()
         WHERE id = $2 AND merchant_id = $3
         RETURNING id, merchant_id, url, signing_secret, event_types, enabled,
-                  COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm`,
+                  COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm,
+                  COALESCE(max_retries, 3) AS max_retries,
+                  COALESCE(initial_delay_ms, 1000) AS initial_delay_ms,
+                  COALESCE(backoff_multiplier, 2.0) AS backoff_multiplier,
+                  COALESCE(max_delay_ms, 300000) AS max_delay_ms`,
       [signingSecret, endpointId, merchantId],
     ).catch(async () => {
       const result = await this.pool.query(
@@ -218,13 +252,21 @@ export class WebhookStore {
       eventTypes: row.event_types ?? [],
       enabled: row.enabled,
       signingAlgorithm: (row.signing_algorithm as "hmac_sha256" | "ed25519") ?? "hmac_sha256",
+      maxRetries: Number(row.max_retries ?? 3),
+      initialDelayMs: Number(row.initial_delay_ms ?? 1000),
+      backoffMultiplier: Number(row.backoff_multiplier ?? 2.0),
+      maxDelayMs: Number(row.max_delay_ms ?? 300000),
     };
   }
 
   async getEndpoint(endpointId: string): Promise<WebhookEndpoint | null> {
     const { rows } = await this.pool.query(
       `SELECT id, merchant_id, url, signing_secret, event_types, enabled,
-              COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm
+              COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm,
+              COALESCE(max_retries, 3) AS max_retries,
+              COALESCE(initial_delay_ms, 1000) AS initial_delay_ms,
+              COALESCE(backoff_multiplier, 2.0) AS backoff_multiplier,
+              COALESCE(max_delay_ms, 300000) AS max_delay_ms
          FROM webhook_endpoints
         WHERE id = $1`,
       [endpointId],
@@ -248,6 +290,10 @@ export class WebhookStore {
       eventTypes: row.event_types ?? [],
       enabled: row.enabled,
       signingAlgorithm: (row.signing_algorithm as "hmac_sha256" | "ed25519") ?? "hmac_sha256",
+      maxRetries: Number(row.max_retries ?? 3),
+      initialDelayMs: Number(row.initial_delay_ms ?? 1000),
+      backoffMultiplier: Number(row.backoff_multiplier ?? 2.0),
+      maxDelayMs: Number(row.max_delay_ms ?? 300000),
     };
   }
 
@@ -257,7 +303,11 @@ export class WebhookStore {
   ): Promise<WebhookEndpoint[]> {
     const { rows } = await this.pool.query(
       `SELECT id, merchant_id, url, signing_secret, event_types, enabled,
-              COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm
+              COALESCE(signing_algorithm, 'hmac_sha256') AS signing_algorithm,
+              COALESCE(max_retries, 3) AS max_retries,
+              COALESCE(initial_delay_ms, 1000) AS initial_delay_ms,
+              COALESCE(backoff_multiplier, 2.0) AS backoff_multiplier,
+              COALESCE(max_delay_ms, 300000) AS max_delay_ms
          FROM webhook_endpoints
         WHERE merchant_id = $1
           AND enabled = TRUE
@@ -273,6 +323,10 @@ export class WebhookStore {
       eventTypes: row.event_types ?? [],
       enabled: row.enabled,
       signingAlgorithm: (row.signing_algorithm as "hmac_sha256" | "ed25519") ?? "hmac_sha256",
+      maxRetries: Number(row.max_retries ?? 3),
+      initialDelayMs: Number(row.initial_delay_ms ?? 1000),
+      backoffMultiplier: Number(row.backoff_multiplier ?? 2.0),
+      maxDelayMs: Number(row.max_delay_ms ?? 300000),
     }));
   }
 

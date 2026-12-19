@@ -28,6 +28,21 @@ export function computeBackoffDelayMs(attempt: number): number | null {
   return BACKOFF_SCHEDULE_MS[attempt] ?? BACKOFF_SCHEDULE_MS[BACKOFF_SCHEDULE_MS.length - 1];
 }
 
+export function computeEndpointBackoffDelayMs(
+  retryNumber: number,
+  policy: {
+    initialDelayMs?: number;
+    backoffMultiplier?: number;
+    maxDelayMs?: number;
+  },
+): number {
+  const initialDelayMs = policy.initialDelayMs ?? 1000;
+  const backoffMultiplier = policy.backoffMultiplier ?? 2.0;
+  const maxDelayMs = policy.maxDelayMs ?? 300000;
+  const delay = initialDelayMs * Math.pow(backoffMultiplier, Math.max(retryNumber - 1, 0));
+  return Math.min(Math.max(Math.round(delay), 1), maxDelayMs);
+}
+
 export interface RetryJobHandle {
   stop: () => void;
   drain: () => Promise<void>;
@@ -72,11 +87,18 @@ export function startWebhookRetryDaemon(
 
     for (const job of claimed) {
       const nextCount = job.retryCount + 1;
+      let endpointPolicy: {
+        maxRetries?: number;
+        initialDelayMs?: number;
+        backoffMultiplier?: number;
+        maxDelayMs?: number;
+      } = {};
       try {
         const endpoint = await store.getEndpoint(job.endpointId);
         if (!endpoint || !endpoint.enabled) {
           throw new Error(`endpoint ${job.endpointId} unavailable`);
         }
+        endpointPolicy = endpoint;
 
         const { attempt } = await deliverOnce(endpoint, job.payload, nextCount, {
           fetch: doFetch,
@@ -96,9 +118,9 @@ export function startWebhookRetryDaemon(
         throw new Error(attempt.responseBody ?? `HTTP ${attempt.httpStatus ?? "no-response"}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const backoff = computeBackoffDelayMs(nextCount);
+        const maxRetries = endpointPolicy.maxRetries ?? 3;
 
-        if (backoff === null) {
+        if (nextCount > maxRetries) {
           const failed = await store.failWebhookRetryPermanently(job.id, job.claimToken, {
             retryCount: nextCount,
             error: msg,
@@ -115,6 +137,7 @@ export function startWebhookRetryDaemon(
           continue;
         }
 
+        const backoff = computeEndpointBackoffDelayMs(nextCount, endpointPolicy);
         const scheduled = await store.scheduleWebhookRetry(job.id, job.claimToken, {
           retryCount: nextCount,
           error: msg,
