@@ -20,7 +20,9 @@ fn create_payment_args(
     merchant_id: &Address,
     amount: i128,
 ) -> CreatePaymentArgs {
+    overpayment_policy: None,
     CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,

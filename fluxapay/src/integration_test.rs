@@ -47,7 +47,9 @@ fn integration_payment_args(
     payment_id: &str,
     merchant_id: &Address,
 ) -> crate::CreatePaymentArgs {
+    overpayment_policy: None,
     crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, payment_id),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -272,6 +274,7 @@ fn test_happy_path_flow() {
 
     payment_client.grant_role(&admin, &Symbol::new(&env, "MERCHANT"), &merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -354,6 +357,7 @@ fn test_settlement_path() {
     let amount = 2000i128;
     payment_client.grant_role(&admin, &Symbol::new(&env, "MERCHANT"), &merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -412,6 +416,7 @@ fn test_failure_and_expiration_path() {
 
     payment_client.grant_role(&admin, &Symbol::new(&env, "MERCHANT"), &merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -541,6 +546,7 @@ fn test_upgrade_contract_storage_compatibility() {
 
     payment_client.grant_role(&admin, &Symbol::new(&env, "MERCHANT"), &merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -591,6 +597,7 @@ fn test_prune_expired_payments_expired_pending() {
     let expires_at = env.ledger().timestamp() + 100;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -640,6 +647,7 @@ fn test_prune_expired_payments_non_expired_skipped() {
     let expires_at = env.ledger().timestamp() + 3600;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -688,6 +696,7 @@ fn test_prune_expired_payments_non_pending_skipped() {
     let expires_at = env.ledger().timestamp() + 100;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -793,6 +802,7 @@ fn test_settle_payment_with_zero_merchant_fee() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -869,6 +879,7 @@ fn test_settle_payment_with_bps_only_fee() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -945,6 +956,7 @@ fn test_settle_payment_with_fixed_fee() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1021,6 +1033,7 @@ fn test_settle_payment_with_combined_fee() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1083,6 +1096,7 @@ fn test_settle_payment_no_registry_configured() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1166,6 +1180,7 @@ fn test_cross_contract_happy_path() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1246,6 +1261,7 @@ fn test_cross_contract_unverified_merchant_rejection() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1305,6 +1321,7 @@ fn test_cross_contract_suspended_merchant_rejection() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1356,6 +1373,7 @@ fn test_cross_contract_registry_not_set_regression() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1441,6 +1459,7 @@ fn setup_dispute(
     let pid = String::from_str(env, payment_id);
     payment_client.grant_role(admin, &Symbol::new(env, "MERCHANT"), &merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: pid.clone(),
         merchant_id: merchant.clone(),
         payer: None,

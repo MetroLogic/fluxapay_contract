@@ -80,6 +80,7 @@ fn create_and_settle(
 ) {
     payment_client.grant_role(admin, &Symbol::new(env, "MERCHANT"), merchant);
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, payment_id),
         merchant_id: merchant.clone(),
         payer: None,
@@ -309,6 +310,7 @@ fn create_and_settle_with_token(
 ) {
     payment_client.grant_role(admin, &Symbol::new(env, "MERCHANT"), merchant);
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, payment_id),
         merchant_id: merchant.clone(),
         payer: None,

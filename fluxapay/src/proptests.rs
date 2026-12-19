@@ -159,6 +159,7 @@ fn setup_pending_payment(
 
     let payment_id = format_id(env, "sm_prop_", 0u64);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -281,6 +282,7 @@ proptest! {
         let expires_at = env.ledger().timestamp() + expires_in;
 
         let args = crate::CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: payment_id.clone(),
             merchant_id: merchant.clone(),
             payer: None,
@@ -338,6 +340,7 @@ proptest! {
         let expires_at = env.ledger().timestamp() + 3600;
 
         let args = crate::CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: payment_id.clone(),
             merchant_id: merchant.clone(),
             payer: None,
@@ -676,6 +679,7 @@ proptest! {
                 &Some(String::from_str(&env, "sig")),
             );
             payment_client.create_payment(&crate::CreatePaymentArgs {
+                overpayment_policy: None,
                 payment_id: payment_id.clone(),
                 merchant_id: merchant.clone(),
                 payer: None,

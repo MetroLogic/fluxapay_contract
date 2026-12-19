@@ -25,6 +25,7 @@ fn create_payment_rejected_when_merchant_payments_index_is_full() {
     });
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "over-cap-payment"),
         merchant_id: merchant,
         payer: None,

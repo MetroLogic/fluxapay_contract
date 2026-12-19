@@ -31,7 +31,9 @@ fn payment_args(
     expires_at: u64,
     retry_of_payment_id: Option<soroban_sdk::String>,
 ) -> CreatePaymentArgs {
+    overpayment_policy: None,
     CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: soroban_sdk::String::from_str(env, payment_id),
         merchant_id: merchant.clone(),
         payer: None,

@@ -201,6 +201,10 @@ impl RefundManager {
         admin: Address,
         usdc_token_address: Address,
     ) -> Result<(), Error> {
+        // Issue #944: block re-initialization / admin takeover.
+        if AccessControl::get_admin(&env).is_some() {
+            return Err(Error::AlreadyInitialized);
+        }
         Self::validate_admin_and_token(&env, admin.clone(), usdc_token_address.clone())?;
         AccessControl::initialize(&env, admin);
         env.storage().persistent().set(
