@@ -5,7 +5,10 @@
 use crate::{
     access_control::role_merchant, CreatePaymentArgs, PaymentProcessor, PaymentProcessorClient,
 };
-use soroban_sdk::{testutils::Address as _, Address, Env, String, Symbol};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _},
+    Address, Env, String, Symbol,
+};
 
 fn setup(env: &Env) -> (Address, PaymentProcessorClient<'_>) {
     let contract_id = env.register(PaymentProcessor, ());
@@ -128,4 +131,54 @@ fn test_get_top_merchants_empty_when_no_payments() {
 
     let ranked = client.get_top_merchants(&10);
     assert_eq!(ranked.len(), 0);
+}
+
+// Issue #941: score decays lazily with inactivity.
+#[test]
+fn test_merchant_score_decays_after_inactivity() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    let (admin, client) = setup(&env);
+
+    let idle = Address::generate(&env);
+    let active = Address::generate(&env);
+    for m in [&idle, &active] {
+        client.grant_role(&admin, &role_merchant(&env), m);
+    }
+
+    client.create_payment(&payment_args(&env, "idle_1", &idle, 1_000_000));
+    assert_eq!(client.get_merchant_score(&idle), 1_000_000);
+
+    // 30 days pass with no activity for `idle`.
+    env.ledger().with_mut(|li| li.timestamp += 30 * 86_400);
+    client.create_payment(&payment_args(&env, "active_1", &active, 900_000));
+
+    let idle_score = client.get_merchant_score(&idle);
+    assert!(idle_score < 1_000_000);
+    assert!(idle_score < client.get_merchant_score(&active));
+    assert_eq!(client.get_merchant_score(&active), 900_000);
+
+    // Ranking uses the decayed score: active merchant now leads.
+    let ranked = client.get_top_merchants(&10);
+    assert_eq!(ranked.get(0).unwrap().merchant_id, active);
+    assert_eq!(ranked.get(1).unwrap().merchant_id, idle);
+    // Raw volume is still reported unchanged.
+    assert_eq!(ranked.get(1).unwrap().total_volume, 1_000_000);
+}
+
+#[test]
+fn test_set_score_decay_rate_admin_only_and_bounds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, client) = setup(&env);
+
+    assert_eq!(client.get_score_decay_rate(), crate::SCORE_DECAY_BPS_PER_DAY);
+    client.set_score_decay_rate(&admin, &10_000);
+    assert_eq!(client.get_score_decay_rate(), 10_000);
+
+    assert!(client.try_set_score_decay_rate(&admin, &0).is_err());
+    assert!(client.try_set_score_decay_rate(&admin, &10_001).is_err());
+    let stranger = Address::generate(&env);
+    assert!(client.try_set_score_decay_rate(&stranger, &9_000).is_err());
 }

@@ -733,3 +733,37 @@ fn a_disallowed_pair_cannot_accumulate_quorum_submissions() {
         .get_oracle_submissions(&Symbol::new(&env, "USDC_FAKE"))
         .is_empty());
 }
+
+// Issue #935: initialization is one-time; a second call (by anyone) is rejected
+// and the original admin and allowlist are preserved.
+#[test]
+fn oracle_cannot_be_reinitialized() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(FXOracle, ());
+    let client = FXOracleClient::new(&env, &contract_id);
+    let deployer = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    let allowed = soroban_sdk::vec![&env, Symbol::new(&env, "USDC"), Symbol::new(&env, "NGN")];
+    client.oracle_initialize_with_tokens(&deployer, &86400, &allowed);
+
+    assert!(client.try_oracle_initialize(&attacker, &86400).is_err());
+    assert!(client
+        .try_oracle_initialize_with_tokens(&attacker, &86400, &soroban_sdk::vec![&env])
+        .is_err());
+
+    assert_eq!(client.get_fx_admin(), Some(deployer));
+    assert!(!client.oracle_has_role(&Symbol::new(&env, "ADMIN"), &attacker));
+    assert!(client.is_token_allowed(&Symbol::new(&env, "USDC")));
+}
+
+// Issue #935: the first initialization must be authorized by the admin.
+#[test]
+#[should_panic]
+fn oracle_initialize_requires_admin_auth() {
+    let env = Env::default();
+    let contract_id = env.register(FXOracle, ());
+    let client = FXOracleClient::new(&env, &contract_id);
+    client.oracle_initialize(&Address::generate(&env), &86400);
+}
