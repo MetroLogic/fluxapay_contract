@@ -112,6 +112,10 @@ pub mod htlc;
 pub mod merchant_auth;
 pub mod meta_transaction;
 mod payment_state_machine;
+// Issue #940 / #1282: `PaymentProcessor` delegates to `PaymentStreaming` and
+// `get_payment_summary` reads linked streams, so the module must be declared.
+pub mod stream;
+pub use stream::{PaymentStream, PaymentStreaming, StreamDataKey, StreamError, StreamStatus};
 pub mod types;
 mod wrapped_xlm;
 use access_control::{
@@ -8315,6 +8319,49 @@ impl PaymentProcessor {
         Ok(payment)
     }
 
+    /// Issue #940: one read returning the payment charge, all non-cancelled
+    /// refunds, and the stream linked to the payment (a stream whose
+    /// `stream_id` equals `payment_id`), so clients avoid three contract calls.
+    ///
+    /// Returns `Error::PaymentNotFound` if the payment does not exist.
+    pub fn get_payment_summary(
+        env: Env,
+        payment_id: String,
+    ) -> Result<PaymentFullSummary, Error> {
+        let charge = Self::get_payment_internal(&env, &payment_id)?;
+
+        let mut refunds: Vec<Refund> = Vec::new(&env);
+        let mut total_refunded: i128 = 0;
+        for refund_id in Self::get_payment_refunds_internal(&env, &payment_id).iter() {
+            let refund = match Self::get_refund_internal(&env, &refund_id) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if refund.status == RefundStatus::Cancelled {
+                continue;
+            }
+            if refund.status == RefundStatus::Completed {
+                total_refunded = total_refunded.saturating_add(refund.amount);
+            }
+            refunds.push_back(refund);
+        }
+
+        let stream: Option<PaymentStream> = env
+            .storage()
+            .persistent()
+            .get(&StreamDataKey::Stream(payment_id.clone()));
+
+        let net_amount = charge.amount.saturating_sub(total_refunded);
+
+        Ok(PaymentFullSummary {
+            charge,
+            refunds,
+            stream,
+            total_refunded,
+            net_amount,
+        })
+    }
+
     pub fn get_payment_status_history(
         env: Env,
         payment_id: String,
@@ -12013,6 +12060,7 @@ mod stream_vesting_test;
 #[cfg(test)] mod subscription_lifecycle_test;
 #[cfg(test)] mod invoice_test;
 #[cfg(test)] mod account_abstraction_test;
+#[cfg(test)] mod payment_summary_test;
 #[cfg(test)] mod meta_transaction_test;
 #[cfg(test)] mod merkle_distributor_test;
 #[cfg(test)] mod treasury_single_admin_threshold_test;
