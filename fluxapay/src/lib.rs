@@ -1346,6 +1346,10 @@ pub enum DataKey {
     ApprovedRouters,
     /// Deployment-specific Soroban native-XLM asset contract address (Issue #947).
     NativeXlmContract,
+    /// Issue #941: Ledger timestamp of the merchant's most recent recorded payment.
+    MerchantLastActivity(Address),
+    /// Issue #941: Admin-configured score decay rate (bps retained per day).
+    ScoreDecayBpsPerDay,
 }
 
 /// Default initial contract version string.
@@ -1430,7 +1434,8 @@ pub struct FeeRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MerchantRankEntry {
     pub merchant_id: Address,
-    /// Composite score used for ranking (equals cumulative gross volume).
+    /// Composite score used for ranking: cumulative gross volume decayed by
+    /// inactivity (Issue #941).
     pub score: i128,
     pub kyc_tier: KycTier,
     /// Total confirmed payments for this merchant.

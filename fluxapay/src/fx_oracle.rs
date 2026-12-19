@@ -137,6 +137,13 @@ impl FXOracle {
         staleness_threshold: u64,
         allowed_tokens: Vec<Symbol>,
     ) {
+        // Issue #935: initialization is one-time and must be signed by the
+        // admin being installed. Re-initialization would otherwise let any
+        // account overwrite the admin, reset multisig, and wipe the allowlist.
+        if AccessControl::get_admin(&env).is_some() {
+            panic!("FXOracle already initialized");
+        }
+        admin.require_auth();
         AccessControl::initialize(&env, admin);
         let threshold = staleness_threshold.clamp(MIN_RATE_AGE_SECS, MAX_RATE_AGE_SECS);
         env.storage()

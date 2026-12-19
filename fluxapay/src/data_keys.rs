@@ -299,4 +299,8 @@ pub enum DataKey {
     /// Issue #1202: Append-only index of dispute IDs filed against a merchant,
     /// used by the paginated `get_merchant_disputes` dashboard view.
     MerchantDisputes(Address),
+    /// Issue #941: Ledger timestamp of the merchant's most recent recorded payment.
+    MerchantLastActivity(Address),
+    /// Issue #941: Admin-configured score decay rate (bps retained per day).
+    ScoreDecayBpsPerDay,
 }
