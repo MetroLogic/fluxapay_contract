@@ -20,7 +20,9 @@ fn payment_args(
     merchant: &Address,
     metadata: Option<Map<String, String>>,
 ) -> CreatePaymentArgs {
+    overpayment_policy: None,
     CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, "pay_meta_01"),
         merchant_id: merchant.clone(),
         payer: None,

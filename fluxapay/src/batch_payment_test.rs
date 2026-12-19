@@ -60,6 +60,7 @@ fn test_create_payments_batch_all_succeed() {
         setup_oracle_and_merchant(&env, &_admin, &payment_client, &merchant_client);
 
     let args1 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_001"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -82,6 +83,7 @@ fn test_create_payments_batch_all_succeed() {
     };
 
     let args2 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_002"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -120,6 +122,7 @@ fn test_create_payments_batch_one_invalid_amount_fails_all() {
         setup_oracle_and_merchant(&env, &_admin, &payment_client, &merchant_client);
 
     let args1 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_bad_001"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -142,6 +145,7 @@ fn test_create_payments_batch_one_invalid_amount_fails_all() {
     };
 
     let args2 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_bad_002"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -183,6 +187,7 @@ fn test_create_payments_batch_duplicate_idempotency_key_within_batch() {
     let client_token = String::from_str(&env, "idempotency_token_123");
 
     let args1 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_dup_001"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -205,6 +210,7 @@ fn test_create_payments_batch_duplicate_idempotency_key_within_batch() {
     };
 
     let args2 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_dup_002"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -243,6 +249,7 @@ fn test_create_payments_batch_size_limit_enforcement() {
     let mut batch = soroban_sdk::vec![&env];
     for i in 0..51 {
         let args = crate::CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: String::from_str(&env, &format!("pay_batch_large_{}", i)),
             merchant_id: merchant.clone(),
             payer: None,
@@ -279,6 +286,7 @@ fn test_create_payments_batch_events_emitted_for_each() {
         setup_oracle_and_merchant(&env, &_admin, &payment_client, &merchant_client);
 
     let args1 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_evt_001"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -301,6 +309,7 @@ fn test_create_payments_batch_events_emitted_for_each() {
     };
 
     let args2 = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_batch_evt_002"),
         merchant_id: merchant.clone(),
         payer: None,

@@ -100,7 +100,9 @@ fn create_payment_args(
     merchant_id: &Address,
     amount: i128,
 ) -> CreatePaymentArgs {
+    overpayment_policy: None,
     CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -3198,6 +3200,7 @@ fn test_create_payment_idempotency_retry_returns_same_payment() {
     let expires_at = env.ledger().timestamp() + 3600;
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -3241,6 +3244,7 @@ fn test_create_payment_idempotency_different_payment_id_fails() {
     let expires_at = env.ledger().timestamp() + 3600;
 
     let args_a = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "idem_pay_a"),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -3362,6 +3366,7 @@ fn test_create_payment_without_idempotency_token_fails_on_retry() {
     let expires_at = env.ledger().timestamp() + 3600;
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6304,6 +6309,7 @@ fn test_merchant_payment_count_accurate_after_creates() {
     assert_eq!(count, 0u32, "Initial count should be 0");
 
     let _ = client.create_payment(&CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay1"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -6339,6 +6345,7 @@ fn test_create_payment_future_expiry_accepted() {
     let future_expiry = now + 7200; // 2 hours in the future
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6378,6 +6385,7 @@ fn test_create_payment_current_timestamp_rejected() {
     let now = env.ledger().timestamp();
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6418,6 +6426,7 @@ fn test_create_payment_past_expiry_rejected() {
     let past_expiry = now - 3600; // 1 hour in the past
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6455,6 +6464,7 @@ fn test_create_payment_duration_min_bound_enforced() {
     client.grant_role(&admin, &role_merchant(&env), &merchant_id);
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6492,6 +6502,7 @@ fn test_create_payment_duration_max_bound_enforced() {
     client.grant_role(&admin, &role_merchant(&env), &merchant_id);
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6531,6 +6542,7 @@ fn test_create_payment_valid_duration_within_bounds() {
     let duration_secs = 7200u64; // 2 hours, within bounds
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6609,6 +6621,7 @@ fn test_create_payment_zero_amount_rejected() {
     client.grant_role(&admin, &role_merchant(&env), &merchant_id);
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6756,6 +6769,7 @@ fn test_create_payment_negative_amount_rejected() {
     client.grant_role(&admin, &role_merchant(&env), &merchant_id);
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,
@@ -6792,6 +6806,7 @@ fn test_create_payment_minimum_positive_amount_accepted() {
     client.grant_role(&admin, &role_merchant(&env), &merchant_id);
 
     let args = CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant_id.clone(),
         payer: None,

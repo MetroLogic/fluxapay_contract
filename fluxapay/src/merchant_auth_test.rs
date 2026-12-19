@@ -10,7 +10,9 @@ use soroban_sdk::{
 };
 
 fn create_payment_args(env: &Env, merchant_id: &Address, payment_id: &str) -> CreatePaymentArgs {
+    overpayment_policy: None,
     CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, payment_id),
         merchant_id: merchant_id.clone(),
         payer: None,

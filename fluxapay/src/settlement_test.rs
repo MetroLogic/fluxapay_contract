@@ -75,6 +75,7 @@ fn create_and_verify(
 ) {
     payment_client.grant_role(admin, &Symbol::new(env, "MERCHANT"), merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, payment_id),
         merchant_id: merchant.clone(),
         payer: None,
@@ -120,6 +121,7 @@ fn create_and_settle(
 ) {
     payment_client.grant_role(admin, &Symbol::new(env, "MERCHANT"), merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, payment_id),
         merchant_id: merchant.clone(),
         payer: None,

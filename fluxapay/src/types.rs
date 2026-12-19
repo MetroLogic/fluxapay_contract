@@ -27,6 +27,18 @@ pub struct SwapAndPayArgsV2 {
 
 pub const MAX_SWAP_SPLITS: u32 = 3;
 
+/// Issue #939: How `verify_payment` treats a payment whose `amount_received`
+/// exceeds the requested `amount` (beyond the configured tolerance).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverpaymentPolicy {
+    /// Keep the full amount and mark the payment `Overpaid` (legacy default).
+    Accept,
+    /// Reject verification with `Error::Overpaid` so the payer can retry.
+    Reject,
+    /// Accept exactly the requested amount, auto-refund the excess and mark
+    /// the payment `Confirmed`.
+    PartialAccept,
 /// Issue #940: single read-only snapshot of a payment — its charge record,
 /// every non-cancelled refund, and the stream linked to it (if any).
 ///

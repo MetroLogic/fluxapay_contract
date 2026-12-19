@@ -38,6 +38,7 @@ fn create_and_verify(
 ) -> PaymentStatus {
     payment_client.grant_role(env, &Symbol::new(env, "MERCHANT"), merchant);
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, payment_id),
         merchant_id: merchant.clone(),
         payer: None,
@@ -199,6 +200,7 @@ fn test_partial_payment_accumulation_multi_tx() {
 
     let payment_id = String::from_str(&env, "PAY_PARTIAL_ACCUM");
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: Some(payer.clone()),
@@ -264,6 +266,7 @@ fn test_partial_payment_expiry_refund() {
     let payment_id = String::from_str(&env, "PAY_PARTIAL_EXPIRE");
     let expiry_ts = env.ledger().timestamp() + 3600;
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: Some(payer.clone()),
@@ -340,6 +343,7 @@ fn test_partial_payment_expiry_auto_creates_refund() {
     let payment_id = String::from_str(&env, "PAY_PARTIAL_AUTO_REFUND");
     let expiry_ts = env.ledger().timestamp() + 3600;
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: Some(payer.clone()),
@@ -423,6 +427,7 @@ fn test_overpayment_auto_refund_amounts_at_expiry() {
 
     let expiry = env.ledger().timestamp() + 3600;
     let make_args = |env: &Env, id: &str, allow_partial: bool| crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(env, id),
         merchant_id: merchant.clone(),
         payer: Some(payer.clone()),
@@ -492,6 +497,7 @@ fn test_bump_payment_ttl() {
     payment_client.grant_role(&Symbol::new(&env, "MERCHANT"), &merchant);
     let payment_id = String::from_str(&env, "PAY_TTL_TEST");
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,

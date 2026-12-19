@@ -734,6 +734,49 @@ fn a_disallowed_pair_cannot_accumulate_quorum_submissions() {
         .is_empty());
 }
 
+/* Issue #944: re-initialization must not allow admin takeover. */
+
+#[test]
+fn test_oracle_reinitialize_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, client) = setup_oracle(&env);
+
+    let attacker = Address::generate(&env);
+    let result = client.try_oracle_initialize(&attacker, &86400);
+    assert_eq!(result, Err(Ok(FXOracleError::AlreadyInitialized)));
+
+    let result = client.try_oracle_initialize_with_tokens(&attacker, &86400, &soroban_sdk::Vec::new(&env));
+    assert_eq!(result, Err(Ok(FXOracleError::AlreadyInitialized)));
+
+    assert_eq!(client.get_fx_admin(), Some(admin));
+}
+
+#[test]
+fn test_payment_processor_reinitialize_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register(crate::PaymentProcessor, ());
+    let client = crate::PaymentProcessorClient::new(&env, &id);
+    client.initialize_payment_processor(&Address::generate(&env));
+
+    let result = client.try_initialize_payment_processor(&Address::generate(&env));
+    assert_eq!(result, Err(Ok(crate::Error::AlreadyInitialized)));
+}
+
+#[test]
+fn test_merchant_registry_reinitialize_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register(crate::merchant_registry::MerchantRegistry, ());
+    let client = crate::merchant_registry::MerchantRegistryClient::new(&env, &id);
+    client.initialize(&Address::generate(&env));
+
+    let result = client.try_initialize(&Address::generate(&env));
+    assert_eq!(
+        result,
+        Err(Ok(crate::merchant_registry::MerchantError::AdminAlreadySet))
+    );
 // Issue #935: initialization is one-time; a second call (by anyone) is rejected
 // and the original admin and allowlist are preserved.
 #[test]

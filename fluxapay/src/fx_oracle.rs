@@ -92,6 +92,8 @@ pub enum FXOracleError {
     /// Pre-existing/unrelated fix, same as above: returned when a pair's
     /// base/quote token is not on the allowlist, but never added to the enum.
     TokenNotAllowed = 10,
+    /// Issue #944: `oracle_initialize` was called on an already-initialized oracle.
+    AlreadyInitialized = 11,
 }
 
 #[contracttype]
@@ -116,9 +118,13 @@ impl FXOracle {
         1
     }
 
-    pub fn oracle_initialize(env: Env, admin: Address, staleness_threshold: u64) {
+    pub fn oracle_initialize(
+        env: Env,
+        admin: Address,
+        staleness_threshold: u64,
+    ) -> Result<(), FXOracleError> {
         let empty = Vec::new(&env);
-        Self::oracle_initialize_with_tokens(env, admin, staleness_threshold, empty);
+        Self::oracle_initialize_with_tokens(env, admin, staleness_threshold, empty)
     }
 
     /// Issue #811: Initialise with a populated token allowlist.
@@ -136,6 +142,11 @@ impl FXOracle {
         admin: Address,
         staleness_threshold: u64,
         allowed_tokens: Vec<Symbol>,
+    ) -> Result<(), FXOracleError> {
+        // Issue #944: block re-initialization, which would let any caller
+        // replace the admin and take over rate publishing.
+        if AccessControl::get_admin(&env).is_some() {
+            return Err(FXOracleError::AlreadyInitialized);
     ) {
         // Issue #935: initialization is one-time and must be signed by the
         // admin being installed. Re-initialization would otherwise let any
@@ -153,6 +164,7 @@ impl FXOracle {
         env.storage()
             .instance()
             .set(&OracleDataKey::AllowedTokens, &allowed_tokens);
+        Ok(())
     }
 
     pub fn oracle_grant_role(

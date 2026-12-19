@@ -380,6 +380,7 @@ fn test_unverified_merchant_cannot_create_payment() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id,
         merchant_id: merchant.clone(),
         payer: None,
@@ -445,6 +446,7 @@ fn test_verified_merchant_can_create_payment() {
     let amount = 1000i128;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1633,6 +1635,7 @@ fn test_basic_tier_cap_enforced() {
     // First payment: $9,000 — should succeed
     let pid1 = String::from_str(&env, "pay_1");
     payment_client.create_payment(&crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: pid1.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1661,6 +1664,7 @@ fn test_basic_tier_cap_enforced() {
     // Second payment: $2,000 — would push total to $11,000, exceeding $10,000 cap
     let pid2 = String::from_str(&env, "pay_2");
     payment_client.create_payment(&crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: pid2.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1710,6 +1714,7 @@ fn test_business_tier_no_cap() {
     // Pay well above any cap — should succeed
     let pid = String::from_str(&env, "pay_big");
     payment_client.create_payment(&crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: pid.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1757,6 +1762,7 @@ fn test_volume_resets_next_month() {
     // Fill up the cap this month ($10,000)
     let pid1 = String::from_str(&env, "pay_m1");
     payment_client.create_payment(&crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: pid1.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -1788,6 +1794,7 @@ fn test_volume_resets_next_month() {
     // Same amount should succeed in the new month
     let pid2 = String::from_str(&env, "pay_m2");
     payment_client.create_payment(&crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: pid2.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -2212,6 +2219,7 @@ fn test_non_whitelisted_payer_rejected() {
     let deposit = Address::generate(&env);
 
     let result = payment_client.try_create_payment(&crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_wl_1"),
         merchant_id: merchant.clone(),
         payer: Some(payer),
@@ -2255,6 +2263,7 @@ fn test_whitelisted_payer_accepted() {
     let deposit = Address::generate(&env);
 
     let payment = payment_client.create_payment(&crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "pay_wl_2"),
         merchant_id: merchant.clone(),
         payer: Some(payer.clone()),
@@ -2532,16 +2541,10 @@ fn test_list_merchants_pagination_cursor_and_integrity() {
 /*  Issue #1407: Two-step KYC tier downgrade with 24-hour cooldown     */
 /* ------------------------------------------------------------------ */
 
-fn setup_registry_with_business_merchant() -> (Env, MerchantRegistryClient, Address, Address) {
+fn setup_registry_with_business_merchant() -> (Env, MerchantRegistryClient<'static>, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().with_mut(|li| li.timestamp = 1_700_000_000);
-#[test]
-fn test_dispute_auto_suspension_threshold_rejected_excluded_and_reinstate() {
-    let env = Env::default();
-    env.mock_all_auths();
-    env.ledger().with_mut(|li| li.timestamp = 1_000);
-
     let contract_id = env.register(MerchantRegistry, ());
     let client = MerchantRegistryClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
@@ -2552,15 +2555,6 @@ fn test_dispute_auto_suspension_threshold_rejected_excluded_and_reinstate() {
         &merchant,
         &String::from_str(&env, "ACME Corp"),
         &String::from_str(&env, "USD"),
-    let refund_manager = Address::generate(&env);
-    let merchant_id = Address::generate(&env);
-
-    client.initialize(&admin);
-    client.set_refund_manager_address(&admin, &refund_manager);
-    client.register_merchant(
-        &merchant_id,
-        &String::from_str(&env, "Merchant"),
-        &String::from_str(&env, "USDC"),
         &None,
         &None,
         &MaybeFeeConfig::None,
@@ -2652,6 +2646,30 @@ fn test_propose_downgrade_to_same_or_higher_tier_is_rejected() {
     client.set_kyc_tier(&admin, &merchant, &KycTier::Basic);
     let r2 = client.try_propose_tier_downgrade(&admin, &merchant, &KycTier::Full);
     assert_eq!(r2, Err(Ok(MerchantError::InvalidDowngradeTier)));
+}
+
+#[test]
+fn test_dispute_auto_suspension_threshold_rejected_excluded_and_reinstate() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+    let contract_id = env.register(MerchantRegistry, ());
+    let client = MerchantRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let refund_manager = Address::generate(&env);
+    let merchant_id = Address::generate(&env);
+
+    client.initialize(&admin);
+    client.set_refund_manager_address(&admin, &refund_manager);
+    client.register_merchant(
+        &merchant_id,
+        &String::from_str(&env, "Merchant"),
+        &String::from_str(&env, "USDC"),
+        &None,
+        &None,
+        &MaybeFeeConfig::None,
+    );
 
     // Configured dispute/lost-dispute threshold is respected for auto-suspension.
     client.set_dispute_threshold(&admin, &2);

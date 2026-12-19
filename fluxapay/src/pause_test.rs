@@ -94,6 +94,7 @@ fn test_global_pause_blocks_creation() {
 
     // Try to create payment
     let res = client.try_create_payment(&CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "p1"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -144,6 +145,7 @@ fn test_creation_pause_blocks_only_creation() {
 
     // create_payment should fail
     let res = client.try_create_payment(&CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: String::from_str(&env, "p1"),
         merchant_id: merchant.clone(),
         payer: None,
@@ -202,6 +204,7 @@ fn test_all_write_ops_blocked_when_paused() {
     let payment_id = String::from_str(&env, "pay1");
     let deposit = Address::generate(&env);
     let _ = client.create_payment(&CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -454,6 +457,7 @@ fn test_refund_claim_is_single_use_after_status_committed_first() {
 
     let payment_id = String::from_str(&env, "cei_payment");
     client.create_payment(&CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant,
         payer: None,

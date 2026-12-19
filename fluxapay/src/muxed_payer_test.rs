@@ -66,6 +66,7 @@ fn test_create_payment_with_g_address_payer_muxed_id_is_none() {
     let deposit_addr = Address::generate(&env);
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -107,6 +108,7 @@ fn test_verify_payment_with_muxed_sender_populates_muxed_id() {
     let muxed_id: u64 = 12345;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -158,6 +160,7 @@ fn test_verify_payment_without_muxed_id_remains_none() {
     let payer = Address::generate(&env);
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -210,6 +213,7 @@ fn test_muxed_payer_auth_not_checked_in_create_or_verify() {
     let muxed_id: u64 = 99999;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,
@@ -261,6 +265,7 @@ fn test_verify_payment_muxed_id_match_succeeds() {
     let muxed_id: u64 = 42_000;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: Some(payer.clone()),
@@ -311,6 +316,7 @@ fn test_verify_payment_muxed_id_mismatch_rejected() {
     let wrong: u64 = 99_999;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: Some(payer.clone()),
@@ -394,6 +400,7 @@ fn test_verified_event_includes_muxed_id() {
     let muxed_id: u64 = 54321;
 
     let args = crate::CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: payment_id.clone(),
         merchant_id: merchant.clone(),
         payer: None,

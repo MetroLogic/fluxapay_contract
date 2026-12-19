@@ -219,6 +219,10 @@ impl PaymentProcessor {
     /// - No error variants are constructed directly in this function.
     /// - Propagates errors returned by `Self::validate_init_admin`.
     pub fn initialize_payment_processor(env: Env, admin: Address) -> Result<(), Error> {
+        // Issue #944: block re-initialization / admin takeover.
+        if AccessControl::get_admin(&env).is_some() {
+            return Err(Error::AlreadyInitialized);
+        }
         Self::validate_init_admin(&env, admin.clone())?;
         AccessControl::initialize(&env, admin);
 
@@ -6071,6 +6075,7 @@ impl PaymentProcessor {
             .get(args.path.len() - 1)
             .unwrap_or(actual_token_in.clone());
         let create_args = CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: args.payment_id.clone(),
             merchant_id: args.merchant_id,
             payer: None,
@@ -6189,6 +6194,7 @@ impl PaymentProcessor {
             .unwrap_or(args.token_in.clone());
 
         let create_args = CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: args.payment_id.clone(),
             merchant_id: args.merchant_id,
             payer: None,

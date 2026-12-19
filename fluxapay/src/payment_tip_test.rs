@@ -28,7 +28,9 @@ fn payment_args(
     merchant: &Address,
     tip_enabled: Option<bool>,
 ) -> CreatePaymentArgs {
+    overpayment_policy: None,
     CreatePaymentArgs {
+        overpayment_policy: None,
         payment_id: soroban_sdk::String::from_str(env, payment_id),
         merchant_id: merchant.clone(),
         payer: None,

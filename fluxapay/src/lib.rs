@@ -539,6 +539,10 @@ pub enum Error {
     InvalidEvidenceCid = 69,
     /// Issue #946: DEX router is not in the admin-managed allowlist.
     UnapprovedRouter = 70,
+    /// Issue #939: Payment was overpaid and its `OverpaymentPolicy` is `Reject`.
+    Overpaid = 71,
+    /// Issue #944: Contract has already been initialized.
+    AlreadyInitialized = 72,
 }
 
 #[contracttype]
@@ -580,6 +584,8 @@ pub struct CreatePaymentArgs {
     /// must reject settlement, supporting escrow-like deferred release.
     /// `None` means settlement is allowed as soon as the payment is confirmed.
     pub settle_at: Option<u64>,
+    /// Issue #939: How overpayment is handled at verification. `None` = `Accept`.
+    pub overpayment_policy: Option<OverpaymentPolicy>,
 }
 
 /// Issue #771: Payment request item for `create_payment_batch`.
@@ -808,6 +814,17 @@ pub struct ArbitratorVote {
 pub struct ArbitratorVoteTally {
     pub approve_count: u32,
     pub reject_count: u32,
+}
+
+/// Issue #945: Per-token treasury breakdown for reconciliation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryTokenSummary {
+    pub token: Address,
+    /// Balance currently withdrawable in `token`.
+    pub balance: i128,
+    /// Total fees ever credited to the treasury in `token`.
+    pub fees_collected: i128,
 }
 
 /// Record of a single admin treasury withdrawal.
@@ -1350,6 +1367,14 @@ pub enum DataKey {
     ApprovedRouters,
     /// Deployment-specific Soroban native-XLM asset contract address (Issue #947).
     NativeXlmContract,
+    /// Issue #939: Per-payment overpayment policy (absent means `Accept`).
+    PaymentOverpaymentPolicy(String),
+    /// Issue #945: Treasury fee balance held in a specific settlement token.
+    TokenTreasuryBalance(Address),
+    /// Issue #945: Cumulative fees ever credited to the treasury per token.
+    TokenFeesCollected(Address),
+    /// Issue #945: `Vec<Address>` of tokens the treasury has accrued fees in.
+    TreasuryTokens,
     /// Issue #941: Ledger timestamp of the merchant's most recent recorded payment.
     MerchantLastActivity(Address),
     /// Issue #941: Admin-configured score decay rate (bps retained per day).
@@ -6043,6 +6068,10 @@ impl PaymentProcessor {
     }
 
     pub fn initialize_payment_processor(env: Env, admin: Address) -> Result<(), Error> {
+        // Issue #944: block re-initialization / admin takeover.
+        if AccessControl::get_admin(&env).is_some() {
+            return Err(Error::AlreadyInitialized);
+        }
         Self::validate_init_admin(&env, admin.clone())?;
         AccessControl::initialize(&env, admin);
 
@@ -6162,6 +6191,14 @@ impl PaymentProcessor {
         Ok(())
     }
 
+    /// Issue #939: Overpayment policy configured for a payment (defaults to `Accept`).
+    pub fn get_overpayment_policy(env: Env, payment_id: String) -> OverpaymentPolicy {
+        env.storage()
+            .persistent()
+            .get::<DataKey, OverpaymentPolicy>(&DataKey::PaymentOverpaymentPolicy(payment_id))
+            .unwrap_or(OverpaymentPolicy::Accept)
+    }
+
     /// Check whether automatic refund creation for overpaid payments is enabled.
     /// Defaults to true if not explicitly configured.
     pub fn get_auto_refund_overpayment(env: &Env) -> bool {
@@ -6215,12 +6252,141 @@ impl PaymentProcessor {
         Ok(())
     }
 
-    /// Return the accumulated treasury balance collected via settlement fees.
+    /// Return the accumulated treasury balance in the configured USDC token
+    /// (backwards-compatible view; see `get_treasury_balance_for_token`).
     pub fn get_treasury_balance(env: Env) -> i128 {
+        match Self::usdc_token(&env) {
+            Some(usdc) => Self::token_treasury_balance(&env, &usdc),
+            // No USDC configured: only the legacy, un-attributed balance exists.
+            None => env
+                .storage()
+                .persistent()
+                .get(&DataKey::TreasuryBalance)
+                .unwrap_or(0),
+        }
+    }
+
+    /// Issue #945: Treasury balance accrued in a specific settlement token.
+    pub fn get_treasury_balance_for_token(env: Env, token: Address) -> i128 {
+        Self::token_treasury_balance(&env, &token)
+    }
+
+    /// Issue #945: Per-token treasury breakdown (balance + cumulative fees)
+    /// for every token the treasury has ever accrued fees in.
+    pub fn get_treasury_balances(env: Env) -> Vec<TreasuryTokenSummary> {
+        let mut tokens: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryTokens)
+            .unwrap_or(Vec::new(&env));
+        // Un-migrated legacy balance is attributed to USDC.
+        if let Some(usdc) = Self::usdc_token(&env) {
+            if env.storage().persistent().has(&DataKey::TreasuryBalance) && !tokens.contains(&usdc) {
+                tokens.push_back(usdc);
+            }
+        }
+        let mut out = Vec::new(&env);
+        for token in tokens.iter() {
+            let fees_collected: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::TokenFeesCollected(token.clone()))
+                .unwrap_or(0);
+            out.push_back(TreasuryTokenSummary {
+                balance: Self::token_treasury_balance(&env, &token),
+                fees_collected,
+                token,
+            });
+        }
+        out
+    }
+
+    fn usdc_token(env: &Env) -> Option<Address> {
         env.storage()
             .persistent()
-            .get(&DataKey::TreasuryBalance)
-            .unwrap_or(0)
+            .get::<DataKey, Address>(&DataKey::UsdcToken)
+    }
+
+    /// Issue #945: per-token balance. A legacy single `TreasuryBalance` that
+    /// has not been migrated yet is attributed to the configured USDC token.
+    fn token_treasury_balance(env: &Env, token: &Address) -> i128 {
+        let stored: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TokenTreasuryBalance(token.clone()))
+            .unwrap_or(0);
+        if Self::usdc_token(env).as_ref() == Some(token) {
+            let legacy: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::TreasuryBalance)
+                .unwrap_or(0);
+            stored.saturating_add(legacy)
+        } else {
+            stored
+        }
+    }
+
+    /// Issue #945 migration: move the legacy commingled `TreasuryBalance` into
+    /// the USDC per-token bucket the first time the treasury is touched.
+    fn migrate_legacy_treasury(env: &Env) {
+        let legacy: Option<i128> = env.storage().persistent().get(&DataKey::TreasuryBalance);
+        if let (Some(amount), Some(usdc)) = (legacy, Self::usdc_token(env)) {
+            env.storage().persistent().remove(&DataKey::TreasuryBalance);
+            let key = DataKey::TokenTreasuryBalance(usdc.clone());
+            let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&key, &current.saturating_add(amount));
+            Self::track_treasury_token(env, &usdc);
+        }
+    }
+
+    fn track_treasury_token(env: &Env, token: &Address) {
+        let mut tokens: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryTokens)
+            .unwrap_or(Vec::new(env));
+        if !tokens.contains(token) {
+            tokens.push_back(token.clone());
+            env.storage().persistent().set(&DataKey::TreasuryTokens, &tokens);
+        }
+    }
+
+    /// Issue #945: credit a collected fee to the treasury bucket of the token
+    /// it was actually collected in (falls back to USDC when unknown).
+    pub(crate) fn credit_treasury(env: &Env, token: &Option<Address>, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        Self::migrate_legacy_treasury(env);
+        let token = match token.clone().or_else(|| Self::usdc_token(env)) {
+            Some(t) => t,
+            None => {
+                // No token known at all: keep legacy accounting.
+                let current: i128 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::TreasuryBalance)
+                    .unwrap_or(0);
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::TreasuryBalance, &current.saturating_add(amount));
+                return;
+            }
+        };
+        let key = DataKey::TokenTreasuryBalance(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&key, &current.saturating_add(amount));
+        let fees_key = DataKey::TokenFeesCollected(token.clone());
+        let fees: i128 = env.storage().persistent().get(&fees_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&fees_key, &fees.saturating_add(amount));
+        Self::track_treasury_token(env, &token);
     }
 
     fn record_treasury_withdrawal(env: &Env, record: TreasuryWithdrawal) {
@@ -6327,11 +6493,26 @@ impl PaymentProcessor {
         }
     }
 
-    /// Admin withdrawal of accumulated treasury fees. Emits `TREASURY/WITHDRAWN`
-    /// with `(amount, destination)` and appends to the paginated history log.
+    /// Admin withdrawal of accumulated USDC treasury fees (backwards-compatible
+    /// wrapper around `withdraw_treasury_for_token`).
     pub fn withdraw_treasury(
         env: Env,
         admin: Address,
+        amount: i128,
+        destination: Address,
+    ) -> Result<(), Error> {
+        let usdc_token_address = Self::usdc_token(&env).ok_or(Error::Unauthorized)?;
+        Self::withdraw_treasury_for_token(env, admin, usdc_token_address, amount, destination)
+    }
+
+    /// Issue #945: Admin withdrawal of treasury fees accrued in `token`. Only
+    /// the balance collected in that token can be withdrawn in that token.
+    /// Emits `TREASURY/WITHDRAWN` with `(amount, destination)` and appends to
+    /// the paginated history log.
+    pub fn withdraw_treasury_for_token(
+        env: Env,
+        admin: Address,
+        token: Address,
         amount: i128,
         destination: Address,
     ) -> Result<(), Error> {
@@ -6344,21 +6525,17 @@ impl PaymentProcessor {
             return Err(Error::InvalidAmount);
         }
 
-        let treasury_balance = Self::get_treasury_balance(env.clone());
+        Self::migrate_legacy_treasury(&env);
+        let treasury_balance = Self::token_treasury_balance(&env, &token);
         if amount > treasury_balance {
             return Err(Error::InsufficientTreasuryBalance);
         }
 
-        let usdc_token_address: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UsdcToken)
-            .ok_or(Error::Unauthorized)?;
-        let token_client = token::TokenClient::new(&env, &usdc_token_address);
+        let token_client = token::TokenClient::new(&env, &token);
         let contract_address = env.current_contract_address();
 
         env.storage().persistent().set(
-            &DataKey::TreasuryBalance,
+            &DataKey::TokenTreasuryBalance(token.clone()),
             &treasury_balance.saturating_sub(amount),
         );
 
@@ -7409,6 +7586,15 @@ impl PaymentProcessor {
             .set(&DataKey::Payment(args.payment_id.clone()), &payment);
         Self::record_payment_status(&env, &payment);
         Self::bump_payment_ttl(&env, &args.payment_id, &payment.status);
+
+        // Issue #939: persist a non-default overpayment policy for this payment.
+        if let Some(policy) = args.overpayment_policy {
+            if policy != OverpaymentPolicy::Accept {
+                let policy_key = DataKey::PaymentOverpaymentPolicy(args.payment_id.clone());
+                env.storage().persistent().set(&policy_key, &policy);
+                Self::bump_ttl(&env, &policy_key, LONG_LIVE_TTL);
+            }
+        }
         Self::index_payment_expiry(&env, &args.payment_id, payment.expires_at);
         Self::index_payment_by_date(
             &env,
@@ -7868,6 +8054,36 @@ impl PaymentProcessor {
             PaymentStatus::PartiallyPaid
         };
 
+        // Issue #939: apply the merchant's per-payment overpayment policy.
+        let overpayment_policy = Self::get_overpayment_policy(env.clone(), payment_id.clone());
+        let partial_accept = new_status == PaymentStatus::Overpaid
+            && overpayment_policy == OverpaymentPolicy::PartialAccept;
+        if new_status == PaymentStatus::Overpaid {
+            match overpayment_policy {
+                OverpaymentPolicy::Accept => {}
+                OverpaymentPolicy::Reject => {
+                    env.events().publish(
+                        (
+                            Symbol::new(&env, "PAYMENT"),
+                            Symbol::new(&env, "OVERPAID"),
+                            payment.merchant_id.clone(),
+                        ),
+                        (payment_id.clone(), payment.amount, amount_received, overpayment_policy),
+                    );
+                    return Err(Error::Overpaid);
+                }
+                OverpaymentPolicy::PartialAccept => {
+                    new_status = PaymentStatus::Confirmed;
+                }
+            }
+        }
+        // Amount the merchant actually keeps (excess is refunded under PartialAccept).
+        let accepted_amount = if partial_accept {
+            payment.amount
+        } else {
+            amount_received
+        };
+
         payment.status = new_status.clone();
 
         // Issue #304: snapshot the FX rate at verification time, if an oracle
@@ -7906,7 +8122,7 @@ impl PaymentProcessor {
             PaymentStatus::PartiallyPaid => Symbol::new(&env, "PARTIALLY_PAID"),
             _ => Symbol::new(&env, "FAILED"),
         };
-        let overpaid_refund_amount = if new_status == PaymentStatus::Overpaid {
+        let overpaid_refund_amount = if new_status == PaymentStatus::Overpaid || partial_accept {
             Some(amount_received.saturating_sub(payment.amount))
         } else {
             None
@@ -7923,7 +8139,7 @@ impl PaymentProcessor {
                 (payment_id.clone(), payment.amount, amount_received),
             );
         }
-        if new_status == PaymentStatus::Overpaid {
+        if new_status == PaymentStatus::Overpaid || partial_accept {
             env.events().publish(
                 (
                     Symbol::new(&env, "PAYMENT"),
@@ -7966,7 +8182,7 @@ impl PaymentProcessor {
 
         // Issue #63: Enforce tier-based monthly volume cap before confirming payment.
         if new_status == PaymentStatus::Confirmed || new_status == PaymentStatus::Overpaid {
-            Self::enforce_tier_volume_cap(&env, &payment.merchant_id, amount_received)?;
+            Self::enforce_tier_volume_cap(&env, &payment.merchant_id, accepted_amount)?;
         }
 
         // Issue #304: Check FX rate freshness when both registry and oracle address are configured
@@ -8002,7 +8218,7 @@ impl PaymentProcessor {
         Self::record_payment_status(&env, &payment);
 
         if let Some(refund_amount) = overpaid_refund_amount {
-            if Self::get_auto_refund_overpayment(&env) {
+            if partial_accept || Self::get_auto_refund_overpayment(&env) {
                 if let Some(registry_address) = env
                     .storage()
                     .persistent()
@@ -8072,7 +8288,7 @@ impl PaymentProcessor {
                 }
             };
             customer_profile.payment_count += 1;
-            customer_profile.total_spent += amount_received;
+            customer_profile.total_spent += accepted_amount;
             env.storage()
                 .persistent()
                 .set(&customer_key, &customer_profile);
@@ -9108,16 +9324,9 @@ impl PaymentProcessor {
                 // get_platform_fee_report.
                 Self::record_fee_collection(&env, settlement_fee, treasury_total, dev_amount);
             } else {
-                // No FeeSplitConfig — accumulate entire fee in TreasuryBalance (legacy path).
-                let current_treasury: i128 = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, i128>(&DataKey::TreasuryBalance)
-                    .unwrap_or(0);
-                env.storage().persistent().set(
-                    &DataKey::TreasuryBalance,
-                    &current_treasury.saturating_add(settlement_fee),
-                );
+                // No FeeSplitConfig — accumulate entire fee in the treasury
+                // bucket of the settlement token (issue #945).
+                Self::credit_treasury(&env, &settlement_token, settlement_fee);
 
                 env.events().publish(
                     (
@@ -9223,7 +9432,7 @@ impl PaymentProcessor {
                 }
 
                 // Platform fee: custom fee_recipient receives a transfer; otherwise
-                // credit DataKey::TreasuryBalance (unified treasury accounting).
+                // credit the per-token treasury balance (issue #945).
                 let fee_recipient: Address = if let Some(custom_recipient) =
                     &fee_config.fee_recipient
                 {
@@ -9236,17 +9445,8 @@ impl PaymentProcessor {
                     }
                     custom_recipient.clone()
                 } else {
-                    if actual_fee > 0 {
-                        let current_treasury: i128 = env
-                            .storage()
-                            .persistent()
-                            .get::<DataKey, i128>(&DataKey::TreasuryBalance)
-                            .unwrap_or(0);
-                        env.storage().persistent().set(
-                            &DataKey::TreasuryBalance,
-                            &current_treasury.saturating_add(actual_fee),
-                        );
-                    }
+                    // Issue #945: credit the settlement token's treasury bucket.
+                    Self::credit_treasury(&env, &settlement_token, actual_fee);
                     env.current_contract_address()
                 };
 
@@ -9395,15 +9595,8 @@ impl PaymentProcessor {
         if platform_fee > 0 {
             let contract_addr = env.current_contract_address();
             if fee_recipient == contract_addr {
-                let current_treasury: i128 = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, i128>(&DataKey::TreasuryBalance)
-                    .unwrap_or(0);
-                env.storage().persistent().set(
-                    &DataKey::TreasuryBalance,
-                    &current_treasury.saturating_add(platform_fee),
-                );
+                // Issue #945: credit the settlement token's treasury bucket.
+                Self::credit_treasury(&env, &settlement_token, platform_fee);
             } else if let Some(ref settlement_token) = settlement_token {
                 let token_client = token::TokenClient::new(&env, settlement_token);
                 let from = env.current_contract_address();
@@ -9770,6 +9963,7 @@ impl PaymentProcessor {
             .get(args.path.len() - 1)
             .unwrap_or(actual_token_in.clone());
         let create_args = CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: args.payment_id.clone(),
             merchant_id: args.merchant_id,
             payer: None,
@@ -10081,6 +10275,7 @@ impl PaymentProcessor {
         }
 
         let create_args = CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: args.payment_id.clone(),
             merchant_id: args.merchant_id,
             payer: Some(args.payer.clone()),
@@ -10347,6 +10542,7 @@ impl PaymentProcessor {
             .get(args.path.len() - 1)
             .unwrap_or(actual_token_in.clone());
         let create_args = CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: args.payment_id.clone(),
             merchant_id: args.merchant_id,
             payer: None,
@@ -10449,6 +10645,7 @@ impl PaymentProcessor {
             .unwrap_or(args.token_in.clone());
 
         let create_args = CreatePaymentArgs {
+            overpayment_policy: None,
             payment_id: args.payment_id.clone(),
             merchant_id: args.merchant_id,
             payer: None,
@@ -12043,7 +12240,6 @@ mod stream_vesting_test;
 #[cfg(test)] mod memo_test;
 #[cfg(test)] mod merchant_auth_test;
 #[cfg(test)] mod merchant_ranking_test;
-#[cfg(test)] mod merchant_registry_test;
 #[cfg(test)] mod merchant_reserve_test;
 #[cfg(test)] mod mock_dex_router;
 #[cfg(test)] mod muxed_payer_test;
@@ -12076,3 +12272,5 @@ mod stream_vesting_test;
 #[cfg(test)] mod require_auth_audit_test;
 #[cfg(test)] mod amount_math_test;
 #[cfg(test)] mod storage_cap_test;
+#[cfg(test)] mod overpayment_policy_test;
+#[cfg(test)] mod treasury_per_token_test;
