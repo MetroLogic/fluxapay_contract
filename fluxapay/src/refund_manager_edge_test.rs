@@ -6,6 +6,9 @@ use soroban_sdk::{
     token, Address, Env, String, Symbol,
 };
 
+#[cfg(test)]
+mod refund_manager_edge_test;
+
 fn setup_refund_manager(env: &Env) -> RefundManagerClient<'_> {
     let contract_id = env.register(RefundManager, ());
     let client = RefundManagerClient::new(env, &contract_id);
@@ -231,4 +234,98 @@ fn test_refund_on_expired_payment_is_rejected() {
     );
 
     assert_eq!(result, Err(Ok(Error::PaymentAlreadyProcessed)));
+}
+
+#[test]
+fn test_refund_on_cancelled_payment_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup_refund_manager(&env);
+    let payment_id = String::from_str(&env, "refund_cancelled_payment");
+    register_payment(&env, &client, &payment_id, 1_000);
+    set_payment_status(&env, &client, &payment_id, PaymentStatus::Cancelled);
+    elapse_refund_cooldown(&env);
+
+    let result = client.try_create_refund(
+        &payment_id,
+        &100i128,
+        &String::from_str(&env, "cancelled payment"),
+        &Address::generate(&env),
+    );
+
+    assert_eq!(result, Err(Ok(Error::PaymentAlreadyProcessed)));
+}
+
+#[test]
+fn test_cumulative_refunds_exceeding_payment_are_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup_refund_manager(&env);
+    let payment_id = String::from_str(&env, "refund_cumulative_limit");
+    register_payment(&env, &client, &payment_id, 1_000);
+    elapse_refund_cooldown(&env);
+    let requester = Address::generate(&env);
+
+    let first_refund = create_refund(&env, &client, &payment_id, 600, &requester);
+    assert_eq!(client.get_refund(&first_refund).amount, 600);
+
+    let result = client.try_create_refund(
+        &payment_id,
+        &401i128,
+        &String::from_str(&env, "exceeds remaining amount"),
+        &requester,
+    );
+
+    assert_eq!(result, Err(Ok(Error::RefundExceedsPayment)));
+    assert_eq!(client.get_payment_refunds(&payment_id).len(), 1);
+}
+
+#[test]
+fn test_duplicate_refund_within_cooldown_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup_refund_manager(&env);
+    let payment_id = String::from_str(&env, "refund_duplicate_cooldown");
+    register_payment(&env, &client, &payment_id, 1_000);
+    elapse_refund_cooldown(&env);
+    let requester = Address::generate(&env);
+
+    let first_refund = create_refund(&env, &client, &payment_id, 100, &requester);
+    assert_eq!(client.get_refund(&first_refund).amount, 100);
+
+    let result = client.try_create_refund(
+        &payment_id,
+        &100i128,
+        &String::from_str(&env, "duplicate refund"),
+        &requester,
+    );
+
+    assert_eq!(result, Err(Ok(Error::RefundCooldownNotElapsed)));
+    assert_eq!(client.get_payment_refunds(&payment_id).len(), 1);
+}
+
+#[test]
+fn test_duplicate_refund_exceeding_payment_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup_refund_manager(&env);
+    let payment_id = String::from_str(&env, "refund_duplicate_full");
+    register_payment(&env, &client, &payment_id, 1_000);
+    elapse_refund_cooldown(&env);
+    let requester = Address::generate(&env);
+
+    let first_refund = create_refund(&env, &client, &payment_id, 1_000, &requester);
+    assert_eq!(client.get_refund(&first_refund).amount, 1_000);
+
+    elapse_refund_cooldown(&env);
+
+    let result = client.try_create_refund(
+        &payment_id,
+        &1_000i128,
+        &String::from_str(&env, "duplicate full refund"),
+        &requester,
+    );
+
+    assert_eq!(result, Err(Ok(Error::RefundExceedsPayment)));
+    assert_eq!(client.get_payment_refunds(&payment_id).len(), 1);
 }
