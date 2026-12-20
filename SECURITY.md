@@ -21,21 +21,12 @@ Report security issues privately via GitHub's **Private Vulnerability Reporting*
 
 | Channel | Details |
 | ------- | ------- |
-| **GitHub Private Advisory** | [Submit via GitHub Security Advisories](../../security/advisories/new) (preferred when enabled) |
-| **Email** | security@fluxapay.com |
-
-If neither private channel is available (for example, email delivery fails or private advisories are disabled), open a public issue with **no technical details** requesting a private disclosure contact, and a maintainer will provide an alternative channel.
-| **GitHub Private Vulnerability Reporting (preferred)** | Open the repository **Security** tab → **Report a vulnerability**, or use [Submit via GitHub Security Advisories](../../security/advisories/new) |
+| **GitHub Private Vulnerability Reporting** | Open the repository **Security** tab → **Report a vulnerability**, or use [Submit via GitHub Security Advisories](../../security/advisories/new) |
 
 > [!NOTE]
-> The previous `security@fluxapay.com` email address is **no longer valid** — the domain has a null MX record and does not accept mail. Please do not send reports to that address. GitHub Private Vulnerability Reporting is the only supported private disclosure channel.
+> GitHub Private Vulnerability Reporting is the **only** supported private disclosure channel. The previous `security@fluxapay.com` email address is no longer valid — the domain has a null MX record and does not accept mail. Please do not send reports to that address.
 
 If the "Report a vulnerability" button is not visible on the Security tab, private vulnerability reporting has not yet been enabled for the repository; in that case, please open a public issue **without any vulnerability details** asking maintainers to enable it, and submit the full report privately once the channel is available.
-| **GitHub Private Vulnerability Reporting** | [Report a vulnerability privately](../../security/advisories/new) — preferred channel |
-| **GitHub Security Advisories** | [Submit via GitHub Security Advisories](../../security/advisories/new) |
-
-> [!NOTE]
-> GitHub Private Vulnerability Reporting must be enabled for this repository (Settings → Code security → Private vulnerability reporting). If the link above is unavailable, please open a minimal, non-sensitive issue asking maintainers to enable it — do **not** include vulnerability details in that issue.
 
 To help us triage quickly, please include:
 
@@ -46,7 +37,6 @@ To help us triage quickly, please include:
 - Any suggested mitigations or patches you have already identified.
 
 We do **not** require a PGP-encrypted submission; GitHub Security Advisories provide a private, encrypted channel for your report.
-We do **not** require a PGP-encrypted submission. If you prefer to encrypt your report, please indicate this in your private GitHub advisory and we will coordinate a key exchange through that private channel.
 
 ---
 
