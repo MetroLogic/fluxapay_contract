@@ -152,7 +152,7 @@ Each artifact's size is printed in the report. If `fluxapay.wasm` differs from `
 |----------|----------|---------|-------------|
 | `ORACLE_SECRET` | Yes | — | Oracle keypair secret key (`S...`), must hold the `ORACLE` role on the FXOracle contract |
 | `FX_ORACLE_CONTRACT_ID` | Yes | — | FXOracle contract address (`C...`). `CONTRACT_ID` is accepted as a fallback |
-| `PRICE_FEED_URL` | No | `https://api.exchangerate.host/latest?base=USD` | Price feed endpoint returning JSON |
+| `PRICE_FEED_URL` | No | `https://allratestoday.com/api/compat/exchangerate-host/latest?base=USD` | Price feed endpoint returning JSON |
 | `PRICE_FEED_RATES_PATH` | No | `rates` | Dot path to the `{ code: rate }` object inside the feed response |
 | `FX_PAIRS` | No | `EUR,BRL,USD` | Comma list of `SYMBOL[:feedKey]`. Stored `Symbol` = units of that currency per 1 USD |
 | `FX_RATE_DECIMALS` | No | `7` | Fixed-point decimals for stored rates (contract convention is 7) |
