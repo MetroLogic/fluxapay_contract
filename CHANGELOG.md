@@ -39,6 +39,7 @@
   - **Migration Note**: This is an on-chain storage format change. Existing payments stored under the variable-length string key on previous testnet deployments are incompatible and will not be found under the hashed key; contract re-deployment or state migration is required.
 
 ### Fixed
+- **PR #1470**: The FX oracle updater's default `PRICE_FEED_URL` pointed at an endpoint that no longer returns rates. It now uses one that serves European Central Bank daily rates without a key; `PRICE_FEED_URL` still overrides it.
 - **CI**: Added missing `contract-dex-router` feature to `fluxapay/Cargo.toml` — resolves `unexpected_cfg` Clippy error for the `#[cfg(feature = "contract-dex-router")]` attribute in `dex_router.rs`.
 - **CI**: Removed unused `String` import from `access_control.rs` and unused `Vec` import from `events.rs` — resolves `unused_imports` Clippy errors promoted to errors by `-D warnings`.
 - **CI**: Fixed empty line between doc comment and `fn expiry_bucket_for` in `lib.rs:6933` — resolves `clippy::empty_line_after_outer_attr` error.

@@ -25,7 +25,7 @@
  *   ORACLE_SECRET           – oracle keypair secret (ORACLE role).           [required]
  *   FX_ORACLE_CONTRACT_ID   – FXOracle contract address (C...).              [required]
  *   PRICE_FEED_URL          – price feed endpoint.
- *                             default: https://api.exchangerate.host/latest?base=USD
+ *                             default: https://allratestoday.com/api/compat/exchangerate-host/latest?base=USD
  *   PRICE_FEED_RATES_PATH   – dot path to the {code: rate} object in the
  *                             feed response. default: "rates"
  *   FX_PAIRS                – comma list of `SYMBOL[:feedKey]` entries. The
@@ -67,7 +67,7 @@ const CONFIG = {
   rpcUrl: process.env.STELLAR_RPC_URL || "https://soroban-testnet.stellar.org",
   networkPassphrase: process.env.NETWORK_PASSPHRASE || Networks.TESTNET,
   priceFeedUrl:
-    process.env.PRICE_FEED_URL || "https://api.exchangerate.host/latest?base=USD",
+    process.env.PRICE_FEED_URL || "https://allratestoday.com/api/compat/exchangerate-host/latest?base=USD",
   priceFeedRatesPath: process.env.PRICE_FEED_RATES_PATH || "rates",
   pairs: parsePairs(process.env.FX_PAIRS || "EUR,BRL,USD"),
   rateDecimals: parseInt(process.env.FX_RATE_DECIMALS || "7", 10),
